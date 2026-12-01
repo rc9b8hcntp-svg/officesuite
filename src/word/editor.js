@@ -2,6 +2,7 @@
 // Traitement de texte
 const WordApp = (() => {
   const { h, dialog, toast, ribbon } = UI;
+  const { EQ, parseCSV, SHAPES } = WordExtras;
   const FONTS = ['Calibri', 'Arial', 'Times New Roman', 'Georgia', 'Verdana', 'Trebuchet MS', 'Garamond', 'Cambria', 'Courier New', 'Consolas', 'Comic Sans MS', 'Segoe UI'];
   const SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72];
   const SYMBOLS = '€ £ ¥ © ® ™ ° ± × ÷ ≠ ≤ ≥ ≈ ∞ √ ∑ π α β γ δ λ µ Ω ½ ¼ ¾ ² ³ « » “ ” … – — • → ← ↑ ↓ ⇒ ✓ ✗ ★ ☐ ☑ É È À Ç Œ œ'.split(' ');
@@ -25,14 +26,16 @@ const WordApp = (() => {
   }
 
   function mount(container, api) {
-    let meta = { page: { ...DOCX.DEFAULT_PAGE }, header: '', footer: '', pageNumbers: false, base: { font: 'Calibri', size: 11, line: 1.15, after: 8 } };
+    let meta = { page: { ...DOCX.DEFAULT_PAGE }, header: '', footer: '', pageNumbers: false, base: { font: 'Calibri', size: 11, line: 1.15, after: 8 }, columns: 1, comments: [] };
     let zoom = 1;
     let savedRange = null;
 
     const body = h('div.doc-body', { contentEditable: 'true', spellcheck: true, lang: 'fr', 'aria-label': 'Contenu du document' });
     const headerEl = h('div.doc-hf.top');
     const footerEl = h('div.doc-hf.bottom');
-    const paper = h('div.paper', {}, headerEl, body, footerEl);
+    const notesEl = h('div.doc-notes', { hidden: true, contenteditable: 'false' });
+    const paper = h('div.paper', {}, headerEl, body, notesEl, footerEl);
+    const review = h('aside.review', { 'aria-label': 'Révision', hidden: true });
     const status = h('div.statusbar');
     const outline = h('nav.outline', { 'aria-label': 'Plan du document', hidden: true });
     const stage = h('div.doc-stage', {}, paper);
@@ -295,6 +298,253 @@ const WordApp = (() => {
       return el;
     })();
 
+    // ---------- Révision : commentaires, notes, suivi des modifications ----------
+    const authorName = () => { try { return localStorage.getItem('officesuite.author') || 'Auteur'; } catch (e) { return 'Auteur'; } };
+    const isoNow = () => new Date().toISOString().slice(0, 19) + 'Z';
+    const fmtDate = (d) => { const t = new Date(d); return Number.isNaN(+t) ? '' : t.toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }); };
+    async function chooseAuthor() {
+      const v = await dialog('Nom de l’auteur', [{ name: 'author', label: 'Nom affiché sur les commentaires et modifications', value: authorName() }]);
+      if (v && v.author.trim()) { try { localStorage.setItem('officesuite.author', v.author.trim()); } catch (e) { /* stockage indisponible */ } }
+    }
+    const commentOf = (cid) => meta.comments.find((c) => String(c.id) === String(cid));
+
+    async function addComment() {
+      restore();
+      const sel = getSelection();
+      if (!sel.rangeCount || !body.contains(sel.anchorNode)) { toast('Place le curseur ou sélectionne du texte dans le document.'); return; }
+      const v = await dialog('Nouveau commentaire', [{ name: 'text', label: 'Commentaire', type: 'textarea' }, { name: 'author', label: 'Auteur', value: authorName() }]);
+      if (!v || !v.text.trim()) return;
+      if (v.author.trim()) { try { localStorage.setItem('officesuite.author', v.author.trim()); } catch (e) { /* ignoré */ } }
+      restore();
+      remember();
+      const id = 'c' + Date.now().toString(36) + Math.floor(Math.random() * 1000);
+      const r = (savedRange || sel.getRangeAt(0)).cloneRange();
+      const startR = r.cloneRange(); startR.collapse(true);
+      const endR = r.cloneRange(); endR.collapse(false);
+      endR.insertNode(h('span.cmt-e', { 'data-cid': id, contenteditable: 'false' }));
+      startR.insertNode(h('span.cmt-s', { 'data-cid': id, contenteditable: 'false' }));
+      meta.comments.push({ id, author: v.author.trim() || 'Auteur', date: isoNow(), text: v.text.trim() });
+      changed(); showReview(true);
+    }
+    function removeComment(cid) {
+      remember();
+      body.querySelectorAll(`.cmt-s[data-cid="${cid}"], .cmt-e[data-cid="${cid}"]`).forEach((n) => n.remove());
+      changed(); refreshReview();
+    }
+    async function editComment(cid) {
+      const c = commentOf(cid);
+      if (!c) return;
+      const v = await dialog('Modifier le commentaire', [{ name: 'text', label: 'Commentaire', type: 'textarea', value: c.text }]);
+      if (v && v.text.trim()) { c.text = v.text.trim(); api.changed(); refreshReview(); }
+    }
+
+    async function insertFootnote() {
+      restore();
+      const v = await dialog('Note de bas de page', [{ name: 'text', label: 'Texte de la note', type: 'textarea' }]);
+      if (!v || !v.text.trim()) return;
+      insertHTML(`<sup class="fn" data-note="${OOXML.esc(v.text.trim())}" contenteditable="false"></sup>`);
+      refreshNotes();
+    }
+    async function editFootnote(el) {
+      const v = await dialog('Note de bas de page', [{ name: 'text', label: 'Texte de la note (vide : supprimer)', type: 'textarea', value: el.dataset.note }], { ok: 'Enregistrer' });
+      if (!v) return;
+      remember();
+      if (v.text.trim()) el.dataset.note = v.text.trim(); else el.remove();
+      changed(); refreshNotes();
+    }
+    function refreshNotes() {
+      const list = Array.from(body.querySelectorAll('sup.fn'));
+      notesEl.hidden = !list.length;
+      notesEl.replaceChildren(...(list.length ? [h('hr'), ...list.map((n, i) => h('p', {}, h('sup', {}, String(i + 1)), ' ', n.dataset.note))] : []));
+    }
+
+    // Suivi des modifications : la frappe et les suppressions sont marquées <ins> / <del> au lieu d'être appliquées
+    let tracking = false;
+    const revEl = (tag) => { const el = document.createElement(tag); el.className = 'tc'; el.dataset.author = authorName(); el.dataset.date = isoNow(); return el; };
+    const closestRev = (n, tag) => { const e = n && (n.nodeType === 1 ? n : n.parentElement); return e ? e.closest(`${tag}.tc`) : null; };
+    const blockOf = (n) => { let e = n.nodeType === 1 ? n : n.parentElement; while (e && e !== body && !/^(P|H[1-6]|LI|TD|TH|BLOCKQUOTE|DIV)$/.test(e.tagName)) e = e.parentElement; return e; };
+    function markDeleted(range) {
+      if (blockOf(range.startContainer) !== blockOf(range.endContainer)) { toast('Le suivi gère les suppressions dans un seul paragraphe. Sélectionne moins de texte.'); return null; }
+      const frag = range.extractContents();
+      frag.querySelectorAll('ins.tc').forEach((i) => i.remove()); // ce qu'on avait inséré soi-même disparaît vraiment
+      frag.querySelectorAll('del.tc').forEach((d) => d.replaceWith(...d.childNodes));
+      if (!frag.textContent && !frag.querySelector('img,sup,span.eq,span.shape')) return null;
+      const del = revEl('del');
+      del.append(frag);
+      range.insertNode(del);
+      return del;
+    }
+    const caretTo = (node, offset) => { const s = getSelection(); s.removeAllRanges(); const r = document.createRange(); r.setStart(node, offset); r.collapse(true); s.addRange(r); savedRange = r.cloneRange(); };
+    const indexIn = (n) => Array.prototype.indexOf.call(n.parentNode.childNodes, n);
+    body.addEventListener('beforeinput', (e) => {
+      if (!tracking || e.defaultPrevented) return;
+      const t = e.inputType, s = getSelection();
+      if (!s.rangeCount || !body.contains(s.anchorNode)) return;
+      if (t === 'insertText' && e.data) {
+        let r = s.getRangeAt(0);
+        const inDel = closestRev(r.startContainer, 'del');
+        if (r.collapsed && inDel) { caretTo(inDel.parentNode, indexIn(inDel) + 1); r = s.getRangeAt(0); }
+        if (!r.collapsed) {
+          e.preventDefault();
+          const del = markDeleted(r);
+          if (del) caretTo(del.parentNode, indexIn(del) + 1);
+          const ins = revEl('ins');
+          ins.textContent = e.data;
+          getSelection().getRangeAt(0).insertNode(ins);
+          caretTo(ins.firstChild, ins.firstChild.length);
+          changed();
+          return;
+        }
+        if (closestRev(r.startContainer, 'ins')) return; // déjà dans une insertion suivie
+        e.preventDefault();
+        const ins = revEl('ins');
+        ins.textContent = e.data;
+        r.insertNode(ins);
+        caretTo(ins.firstChild, ins.firstChild.length);
+        changed();
+      } else if (t === 'deleteContentBackward' || t === 'deleteContentForward') {
+        const back = t === 'deleteContentBackward';
+        if (s.isCollapsed) s.modify('extend', back ? 'backward' : 'forward', 'character');
+        const r = s.getRangeAt(0);
+        if (r.collapsed) return;
+        const inIns = closestRev(r.commonAncestorContainer, 'ins');
+        if (inIns) return; // supprimer sa propre insertion : suppression réelle
+        e.preventDefault();
+        const inDel = closestRev(r.commonAncestorContainer, 'del');
+        if (inDel) { caretTo(inDel.parentNode, indexIn(inDel) + (back ? 0 : 1)); return; }
+        const del = markDeleted(r);
+        if (del) caretTo(del.parentNode, indexIn(del) + (back ? 0 : 1)); else s.collapseToStart();
+        changed();
+      }
+    });
+    function toggleTracking(on = !tracking) {
+      tracking = on;
+      document.getElementById('track-btn')?.classList.toggle('on', tracking);
+      toast(tracking ? 'Suivi des modifications activé : frappe et suppressions sont marquées (la mise en forme n’est pas suivie).' : 'Suivi des modifications désactivé.');
+      if (tracking) showReview(true);
+    }
+    const revisions = () => Array.from(body.querySelectorAll('ins.tc, del.tc'));
+    function resolveRev(el, accept) {
+      remember();
+      const keep = (el.tagName === 'INS') === accept;
+      if (keep) el.replaceWith(...el.childNodes); else el.remove();
+      body.normalize();
+      changed(); refreshReview();
+    }
+    function resolveAll(accept) {
+      const list = revisions();
+      if (!list.length) { toast('Aucune modification à traiter.'); return; }
+      remember();
+      for (const el of list) if (el.isConnected) { if ((el.tagName === 'INS') === accept) el.replaceWith(...el.childNodes); else el.remove(); }
+      body.normalize();
+      changed(); refreshReview();
+    }
+    function currentRev(next = false) {
+      const list = revisions();
+      if (!list.length) return null;
+      const here = savedRange && closestRev(savedRange.startContainer, 'ins') || savedRange && closestRev(savedRange.startContainer, 'del');
+      if (here && !next) return here;
+      const from = savedRange ? list.findIndex((el) => savedRange.comparePoint(el, 0) > 0 || (here && el === here)) : 0;
+      const i = here ? list.indexOf(here) + 1 : from < 0 ? 0 : from;
+      return list[i % list.length];
+    }
+    function gotoRev() {
+      const el = currentRev(true);
+      if (!el) { toast('Aucune modification dans le document.'); return; }
+      el.scrollIntoView({ block: 'center' });
+      const r = document.createRange(); r.selectNodeContents(el); savedRange = r; restore();
+    }
+    function showReview(on = review.hidden) { review.hidden = !on; refreshReview(); }
+    function refreshReview() {
+      if (review.hidden) return;
+      const ends = Array.from(body.querySelectorAll('.cmt-e'));
+      const revs = revisions();
+      const notes = Array.from(body.querySelectorAll('sup.fn'));
+      const btn = (label, fn) => h('button.btn.small', { type: 'button', onclick: fn }, label);
+      review.replaceChildren(
+        h('h3', {}, 'Commentaires'),
+        ...(ends.length ? ends.map((e) => {
+          const c = commentOf(e.dataset.cid);
+          if (!c) return null;
+          return h('div.rv-item', {}, h('b', {}, c.author), h('small', {}, fmtDate(c.date)), h('p', {}, c.text),
+            btn('Aller', () => { e.scrollIntoView({ block: 'center' }); }), btn('Modifier', () => editComment(c.id)), btn('Supprimer', () => removeComment(c.id)));
+        }) : [h('p.empty', {}, 'Aucun commentaire. Sélectionne du texte puis « Nouveau commentaire ».')]),
+        h('h3', {}, 'Modifications suivies'),
+        ...(revs.length ? revs.map((el) => h('div.rv-item', {}, h('b', {}, el.tagName === 'INS' ? 'Insertion' : 'Suppression'), h('small', {}, `${el.dataset.author || ''} ${fmtDate(el.dataset.date)}`),
+          h('p', {}, (el.textContent || '(objet)').slice(0, 120)), btn('Accepter', () => resolveRev(el, true)), btn('Refuser', () => resolveRev(el, false))))
+          : [h('p.empty', {}, 'Aucune modification suivie.')]),
+        h('h3', {}, 'Notes de bas de page'),
+        ...(notes.length ? notes.map((n, i) => h('div.rv-item', {}, h('p', {}, `${i + 1}. ${n.dataset.note}`), btn('Modifier', () => editFootnote(n)))) : [h('p.empty', {}, 'Aucune note.')]));
+    }
+
+    // ---------- Équations et formes ----------
+    async function equationDialog(current = '') {
+      const preview = h('div.eq-preview');
+      const p = dialog('Équation', [{ name: 'src', label: 'Formule', type: 'textarea', rows: 3, value: current }],
+        { message: 'Syntaxe : \\frac{a}{b}, \\sqrt{x}, x^2, x_i, \\sum_{i=1}^{n}, \\int, \\alpha, \\pi, \\pm, \\leq…', extra: preview });
+      setTimeout(() => {
+        const ta = document.querySelector('.backdrop textarea');
+        if (!ta) return;
+        const up = () => { preview.innerHTML = EQ.html(EQ.parse(ta.value)); };
+        ta.addEventListener('input', up); up();
+      });
+      const v = await p;
+      return v && v.src.trim() ? v.src.trim() : null;
+    }
+    const eqHtml = (src) => `<span class="eq" data-eq="${OOXML.esc(src)}" contenteditable="false">${EQ.html(EQ.parse(src))}</span>`;
+    async function insertEquation() { restore(); const src = await equationDialog(); if (src) insertHTML(eqHtml(src)); }
+
+    async function shapeDialog(kind, cur = {}) {
+      const v = await dialog(SHAPES[kind] || 'Forme', [
+        { name: 'text', label: 'Texte', type: 'textarea', rows: 3, value: cur.text ?? '' },
+        { name: 'fillOn', label: 'Remplissage', type: 'checkbox', value: cur.fill !== undefined ? !!cur.fill : kind !== 'textbox' },
+        { name: 'fill', label: 'Couleur de remplissage', type: 'color', value: '#' + (cur.fill || 'dbe7ff') },
+        { name: 'lineOn', label: 'Contour', type: 'checkbox', value: cur.line !== undefined ? !!cur.line : true },
+        { name: 'line', label: 'Couleur du contour', type: 'color', value: '#' + (cur.line || '3267e3') },
+        { name: 'w', label: 'Largeur (pixels)', type: 'number', value: cur.w || 180 }, { name: 'h', label: 'Hauteur (pixels)', type: 'number', value: cur.h || (kind === 'textbox' ? 70 : 100) }]);
+      if (!v) return null;
+      return { kind, text: v.text, fill: v.fillOn ? v.fill.slice(1).toUpperCase() : '', line: v.lineOn ? v.line.slice(1).toUpperCase() : '', w: Math.max(20, Math.min(900, +v.w || 180)), h: Math.max(20, Math.min(900, +v.h || 90)) };
+    }
+    async function insertShape(kind) { restore(); const o = await shapeDialog(kind); if (o) insertHTML(WordExtras.shapeHtml(o) + '&nbsp;'); }
+
+    // ---------- Publipostage ----------
+    const merge = { fields: [], records: [], index: -1 };
+    async function loadMergeData() {
+      const f = await UI.pickFile('.csv,.tsv,.txt');
+      if (!f) return;
+      const d = parseCSV(await f.text());
+      if (!d.fields.length || !d.records.length) { toast('Le fichier doit avoir une ligne de titres puis au moins une ligne de données.'); return; }
+      Object.assign(merge, d, { index: -1 });
+      toast(`${d.records.length} enregistrement(s), champs : ${d.fields.join(', ')}`);
+    }
+    async function insertMergeField() {
+      if (!merge.fields.length) { toast('Charge d’abord un fichier de données (CSV).'); return; }
+      restore();
+      const v = await dialog('Insérer un champ', [{ name: 'f', label: 'Champ', type: 'select', options: merge.fields }]);
+      if (v) insertHTML(`<span class="mf" data-field="${OOXML.esc(v.f)}" contenteditable="false">«${OOXML.esc(v.f)}»</span>`);
+    }
+    function previewMerge(step) {
+      if (!merge.records.length) { toast('Charge d’abord un fichier de données (CSV).'); return; }
+      merge.index = step === 0 ? -1 : (merge.index + step + merge.records.length) % merge.records.length;
+      for (const el of body.querySelectorAll('.mf')) el.textContent = merge.index < 0 ? `«${el.dataset.field}»` : merge.records[merge.index][el.dataset.field] ?? '';
+      toast(merge.index < 0 ? 'Aperçu désactivé.' : `Aperçu : enregistrement ${merge.index + 1} sur ${merge.records.length}`);
+    }
+    async function finishMerge() {
+      if (!merge.records.length) { toast('Charge d’abord un fichier de données (CSV).'); return; }
+      if (!body.querySelector('.mf')) { toast('Insère au moins un champ de fusion dans le document.'); return; }
+      const ok = await dialog('Terminer la fusion', [], { ok: 'Fusionner', message: `Le document sera remplacé par ${merge.records.length} exemplaires, un par page. Tu peux annuler avec Ctrl+Z.` });
+      if (!ok) return;
+      previewMerge(0);
+      remember();
+      const parts = merge.records.map((rec) => {
+        const copy = body.cloneNode(true);
+        copy.querySelectorAll('.mf').forEach((el) => el.replaceWith(document.createTextNode(rec[el.dataset.field] ?? '')));
+        return copy.innerHTML;
+      });
+      body.innerHTML = parts.join(DOCX.PAGEBREAK);
+      changed(); refreshNotes(); refreshReview();
+    }
+
     // ---------- Mise en page ----------
     function applyPage() {
       const p = meta.page;
@@ -302,6 +552,11 @@ const WordApp = (() => {
       paper.style.minHeight = p.height + 'mm';
       paper.style.padding = `${p.top}mm ${p.right}mm ${p.bottom}mm ${p.left}mm`;
       paper.style.zoom = zoom;
+      // Repères de changement de page à l'écran
+      paper.style.backgroundImage = 'linear-gradient(to bottom, transparent calc(100% - 2px), #b8c0cf calc(100% - 2px))';
+      paper.style.backgroundSize = `100% ${p.height}mm`;
+      body.style.columnCount = meta.columns > 1 ? meta.columns : '';
+      body.style.columnGap = meta.columns > 1 ? '12.5mm' : '';
       body.style.fontFamily = `'${meta.base.font}', Carlito, sans-serif`;
       body.style.fontSize = meta.base.size + 'pt';
       body.style.lineHeight = meta.base.line;
@@ -352,14 +607,19 @@ const WordApp = (() => {
     function changed() {
       api.changed();
       clearTimeout(statusTimer);
-      statusTimer = setTimeout(() => { updateStatus(); refreshOutline(); }, 200);
+      statusTimer = setTimeout(() => { updateStatus(); refreshOutline(); refreshNotes(); refreshReview(); }, 200);
     }
     body.addEventListener('input', changed);
 
     body.addEventListener('paste', (e) => {
       const html = e.clipboardData.getData('text/html');
       const image = Array.from(e.clipboardData.files).find((f) => f.type.startsWith('image/'));
-      if (html) { e.preventDefault(); insertHTML(sanitize(html)); }
+      if (html) {
+        e.preventDefault();
+        const clean = sanitize(html);
+        if (tracking && !/<(p|div|ul|ol|table|h[1-6]|blockquote)\b/i.test(clean) && clean.trim()) insertHTML(`<ins class="tc" data-author="${OOXML.esc(authorName())}" data-date="${isoNow()}">${clean}</ins>`);
+        else insertHTML(clean);
+      }
       else if (image) { e.preventDefault(); UI.readDataURL(image).then((src) => insertHTML(`<img src="${src}" style="max-width:100%">`)); }
     });
     body.addEventListener('keydown', (e) => {
@@ -387,6 +647,8 @@ const WordApp = (() => {
     });
     // Ctrl+clic ouvre un lien ; un clic sur une image permet de la redimensionner
     body.addEventListener('click', (e) => {
+      const mark = e.target.closest('.cmt-s, .cmt-e');
+      if (mark) { showReview(true); return; }
       const a = e.target.closest('a');
       if (a && (e.ctrlKey || e.metaKey)) {
         const href = a.getAttribute('href');
@@ -395,6 +657,18 @@ const WordApp = (() => {
       }
     });
     body.addEventListener('dblclick', async (e) => {
+      const eq = e.target.closest('.eq'), shape = e.target.closest('.shape'), fn = e.target.closest('sup.fn');
+      if (eq) {
+        const src = await equationDialog(eq.dataset.eq);
+        if (src) { remember(); eq.dataset.eq = src; eq.innerHTML = EQ.html(EQ.parse(src)); changed(); }
+        return;
+      }
+      if (shape) {
+        const o = await shapeDialog(shape.dataset.kind, { text: shape.dataset.text, fill: shape.dataset.fill, line: shape.dataset.line, w: parseFloat(shape.style.width), h: parseFloat(shape.style.height) });
+        if (o) { remember(); const tpl = document.createElement('template'); tpl.innerHTML = WordExtras.shapeHtml(o); shape.replaceWith(tpl.content.firstChild); changed(); }
+        return;
+      }
+      if (fn) { editFootnote(fn); return; }
       if (e.target.tagName !== 'IMG') return;
       const img = e.target;
       const v = await dialog('Image', [{ name: 'w', label: 'Largeur (pixels)', type: 'number', value: img.width }, { name: 'alt', label: 'Texte de remplacement', value: img.alt }]);
@@ -431,7 +705,10 @@ const WordApp = (() => {
       ],
       Insertion: [
         ['Pages', [b('Saut de page', 'Saut de page (Ctrl+Entrée)', () => insertBlocks(DOCX.PAGEBREAK + '<p><br></p>')), b('Table des matières', '', insertTOC)]],
-        ['Objets', [b('Tableau', '', insertTable), b('Image', '', insertImage), b('Lien', 'Lien (Ctrl+K)', insertLink), b('Ligne', 'Ligne horizontale', () => cmd('insertHorizontalRule'))]],
+        ['Objets', [b('Tableau', '', insertTable), b('Image', '', insertImage), b('Lien', 'Lien (Ctrl+K)', insertLink), b('Ligne', 'Ligne horizontale', () => cmd('insertHorizontalRule')),
+          b('Équation', 'Insérer une équation', insertEquation), b('Zone de texte', '', () => insertShape('textbox')),
+          { label: 'Forme', title: 'Insérer une forme', menu: Object.entries(SHAPES).filter(([k]) => k !== 'textbox').map(([k, label]) => ({ label, action: () => insertShape(k) })) }]],
+        ['Références', [b('Note de bas de page', '', insertFootnote), b('Commentaire', '', addComment)]],
         ['Texte', [b('Date', '', () => cmd('insertText', new Date().toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' }))),
           h('select.rsel', { 'aria-label': 'Symbole', onchange: (e) => { if (e.target.value) cmd('insertText', e.target.value); e.target.value = ''; } }, h('option', { value: '' }, 'Symbole'), SYMBOLS.map((s) => h('option', { value: s }, s))),
           b('En-tête et pied', '', headerFooter)]],
@@ -441,29 +718,48 @@ const WordApp = (() => {
         ['Colonnes', [b('+ à gauche', '', () => tableOp('colBefore')), b('+ à droite', '', () => tableOp('colAfter')), b('Supprimer', 'Supprimer la colonne', () => tableOp('delCol'))]],
         ['Cellules', [b('Fusionner à droite', '', () => tableOp('merge')), { color: '#dbe7ff', label: 'Remplissage', title: 'Couleur de la cellule', action: (v) => { const cell = currentCell(); if (cell) { remember(); cell.style.backgroundColor = v; changed(); } } }, b('Supprimer le tableau', '', () => tableOp('delTable'))]],
       ],
-      'Mise en page': [['Page', [b('Format et marges', '', pageSetup), b('En-tête et pied de page', '', headerFooter)]]],
+      'Mise en page': [['Page', [b('Format et marges', '', pageSetup), b('En-tête et pied de page', '', headerFooter),
+        { title: 'Colonnes', id: 'cols-sel', options: [['1', '1 colonne'], ['2', '2 colonnes'], ['3', '3 colonnes'], ['4', '4 colonnes']], value: '1', width: 110, action: (v) => { remember(); meta.columns = +v; applyPage(); changed(); } }]]],
+      Révision: [
+        ['Commentaires', [b('Nouveau commentaire', '', addComment), b('Panneau', 'Afficher ou masquer le panneau de révision', () => showReview())]],
+        ['Suivi', [{ label: 'Suivi des modifications', title: 'Activer ou couper le suivi des modifications', id: 'track-btn', action: () => toggleTracking() },
+          b('Suivante', 'Aller à la modification suivante', gotoRev), b('Accepter', 'Accepter la modification sélectionnée', () => { const el = currentRev(); if (el) resolveRev(el, true); else toast('Aucune modification.'); }),
+          b('Refuser', 'Refuser la modification sélectionnée', () => { const el = currentRev(); if (el) resolveRev(el, false); else toast('Aucune modification.'); }),
+          b('Tout accepter', '', () => resolveAll(true)), b('Tout refuser', '', () => resolveAll(false))]],
+        ['Auteur', [b('Mon nom', '', chooseAuthor)]]],
+      Publipostage: [
+        ['Données', [b('Charger un fichier CSV', 'Liste de destinataires : première ligne = titres des champs', loadMergeData), b('Insérer un champ', '', insertMergeField)]],
+        ['Fusion', [b('Aperçu', 'Afficher ou masquer les valeurs', () => previewMerge(merge.index < 0 ? 1 : 0)), b('◀', 'Enregistrement précédent', () => previewMerge(-1)), b('▶', 'Enregistrement suivant', () => previewMerge(1)), b('Terminer la fusion', '', finishMerge)]]],
       Affichage: [['Affichage', [
         b('Plan', 'Afficher le plan du document', () => { outline.hidden = !outline.hidden; refreshOutline(); }),
         b('Statistiques', '', () => { const n = counts(); dialog('Statistiques', [], { cancel: null, ok: 'Fermer', message: `${n.words} mots, ${n.chars} caractères (${n.noSpace} sans les espaces), ${n.paragraphs} paragraphes.` }); }),
         b('Correcteur', 'Activer ou couper le correcteur orthographique', () => { body.spellcheck = !body.spellcheck; body.blur(); body.focus(); toast(`Correcteur ${body.spellcheck ? 'activé' : 'désactivé'}`); })]]],
     });
 
-    container.append(bar, findBar, h('div.work', {}, outline, stage), status);
+    container.append(bar, findBar, h('div.work', {}, outline, stage, review), status);
     document.execCommand('defaultParagraphSeparator', false, 'p');
 
     function load(model) {
-      meta = { page: model.page, header: model.header, footer: model.footer, pageNumbers: model.pageNumbers, base: model.base };
+      meta = { page: model.page, header: model.header, footer: model.footer, pageNumbers: model.pageNumbers, base: model.base, columns: model.columns || 1, comments: model.comments || [] };
+      const sel = document.getElementById('cols-sel');
+      if (sel) sel.value = String(meta.columns);
       body.innerHTML = model.html;
       savedRange = null;
       past = []; future = [];
       normalize();
       applyPage();
       refreshOutline();
+      refreshNotes();
+      refreshReview();
     }
     load({ ...meta, html: '<p><br></p>' });
     body.focus();
 
-    const printContent = () => h('div.print-doc', { style: body.getAttribute('style') }, ...Array.from(body.cloneNode(true).childNodes));
+    const printContent = () => {
+      const notes = Array.from(body.querySelectorAll('sup.fn'));
+      return h('div.print-doc', { style: body.getAttribute('style') }, ...Array.from(body.cloneNode(true).childNodes),
+        notes.length ? h('div.print-notes', {}, h('hr'), ...notes.map((n, i) => h('p', {}, h('sup', {}, String(i + 1)), ' ', n.dataset.note))) : null);
+    };
 
     return {
       formats: ['docx', 'txt', 'html'],

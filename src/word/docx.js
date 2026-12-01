@@ -5,6 +5,7 @@ const DOCX = (() => {
   const HIGHLIGHT = { yellow: 'FFFF00', green: '00FF00', cyan: '00FFFF', magenta: 'FF00FF', blue: '0000FF', red: 'FF0000', darkBlue: '000080', darkCyan: '008080', darkGreen: '008000', darkMagenta: '800080', darkRed: '800000', darkYellow: '808000', darkGray: '808080', lightGray: 'C0C0C0', black: '000000' };
   const ALIGN_IN = { center: 'center', right: 'right', end: 'right', both: 'justify', distribute: 'justify' };
   const LIST_IN = { decimal: 'decimal', lowerLetter: 'lower-alpha', upperLetter: 'upper-alpha', lowerRoman: 'lower-roman', upperRoman: 'upper-roman' };
+  const KIND_FROM_PRST = WordExtras.KIND_FROM_PRST;
   const DEFAULT_PAGE = { width: 210, height: 297, top: 25, right: 25, bottom: 25, left: 25 }; // mm
   const twipMm = (t) => Math.round((t / 1440) * 25.4 * 10) / 10;
   const mmTwip = (m) => Math.round((m / 25.4) * 1440);
@@ -122,10 +123,16 @@ const DOCX = (() => {
 
     const footnotes = {};
     const notesXml = partOf('footnotes') ? await OOXML.xml(zip, partOf('footnotes')) : null;
-    for (const n of kids(notesXml, 'footnote')) if (!attr(n, 'type')) footnotes[attr(n, 'id')] = all(n, 't').map((t) => t.textContent).join('');
-    const usedNotes = [];
+    const noteText = (n) => kids(n, 'p').map((p) => all(p, 't').map((t) => t.textContent).join('')).join('\n').trim();
+    for (const n of kids(notesXml, 'footnote')) if (!attr(n, 'type')) footnotes['f' + attr(n, 'id')] = noteText(n);
+    const endXml = partOf('endnotes') ? await OOXML.xml(zip, partOf('endnotes')) : null;
+    for (const n of kids(endXml, 'endnote')) if (!attr(n, 'type')) footnotes['e' + attr(n, 'id')] = noteText(n);
 
-    if (partOf('comments')) warnings.add('les commentaires');
+    const comments = [];
+    const commentsXml = partOf('comments') ? await OOXML.xml(zip, partOf('comments')) : null;
+    for (const c of kids(commentsXml, 'comment')) comments.push({ id: attr(c, 'id'), author: attr(c, 'author') || '', date: attr(c, 'date') || '', text: noteText(c) });
+    const ranged = new Set();
+    const rev = (c) => `data-author="${esc(attr(c, 'author') || '')}" data-date="${esc(attr(c, 'date') || '')}"`;
 
     function css(f, ref) {
       const out = [];
@@ -143,6 +150,25 @@ const DOCX = (() => {
     }
 
     async function drawing(el, partRels) {
+      const wsp = all(el, 'wsp')[0];
+      if (wsp) {
+        const geom = attr(all(wsp, 'prstGeom')[0], 'prst') || 'rect';
+        const solid = (parent) => {
+          const c = kid(parent, 'solidFill')?.firstElementChild;
+          if (!c) return '';
+          const v = attr(c, 'val');
+          return isHex(v) ? v.toUpperCase() : (theme[({ tx1: 'dk1', tx2: 'dk2', bg1: 'lt1', bg2: 'lt2' })[v] || v] || '');
+        };
+        const spPr = kid(wsp, 'spPr');
+        const ext = all(el, 'extent')[0];
+        const txt = all(wsp, 'txbxContent')[0];
+        const text = txt ? all(txt, 'p').map((p) => all(p, 't').map((t) => t.textContent).join('')).join('\n').trim() : '';
+        const fill = solid(spPr);
+        const line = solid(kid(spPr, 'ln')) || (kid(spPr, 'ln', 'noFill') ? '' : '666666');
+        if (all(el, 'anchor').length) warnings.add('la position des formes flottantes');
+        const kind = KIND_FROM_PRST[geom] || 'rect';
+        return WordExtras.shapeHtml({ kind: kind === 'rect' && text && !fill ? 'textbox' : kind, fill, line: kind === 'rect' && text && !fill && !kid(spPr, 'ln', 'solidFill') ? '' : line, text, w: ext ? num(attr(ext, 'cx')) / 9525 : 180, h: ext ? num(attr(ext, 'cy')) / 9525 : 90 });
+      }
       const blip = all(el, 'blip')[0] || all(el, 'imagedata')[0];
       const id = blip && (rattr(blip, 'embed') || rattr(blip, 'id'));
       const rel = id && partRels[id];
@@ -174,11 +200,20 @@ const DOCX = (() => {
           await inline(c, ref, partRels, inner);
           const safe = /^(https?:|mailto:|#)/i.test(href);
           chunks[chunks.length - 1] += safe ? `<a href="${esc(href)}">${inner.join('')}</a>` : inner.join('');
-        } else if (tag === 'del' || tag === 'moveFrom') warnings.add('le suivi des modifications (accepté automatiquement)');
-        else if (['ins', 'moveTo', 'smartTag', 'fldSimple', 'sdt', 'sdtContent', 'customXml'].includes(tag)) await inline(c, ref, partRels, chunks);
+        } else if (['del', 'moveFrom', 'ins', 'moveTo'].includes(tag)) {
+          const inner = [''];
+          await inline(c, ref, partRels, inner);
+          const t = tag === 'del' || tag === 'moveFrom' ? 'del' : 'ins';
+          chunks[chunks.length - 1] += `<${t} class="tc" ${rev(c)}>${inner.join('')}</${t}>`;
+        } else if (tag === 'commentRangeStart') { ranged.add(attr(c, 'id')); chunks[chunks.length - 1] += `<span class="cmt-s" data-cid="${esc(attr(c, 'id'))}"></span>`; }
+        else if (tag === 'commentRangeEnd') chunks[chunks.length - 1] += `<span class="cmt-e" data-cid="${esc(attr(c, 'id'))}"></span>`;
+        else if (tag === 'fldSimple' && /MERGEFIELD/i.test(attr(c, 'instr') || '')) {
+          const name = /MERGEFIELD\s+"?([^"\s\\]+)/i.exec(attr(c, 'instr'))[1];
+          chunks[chunks.length - 1] += `<span class="mf" data-field="${esc(name)}">«${esc(name)}»</span>`;
+        } else if (['smartTag', 'fldSimple', 'sdt', 'sdtContent', 'customXml'].includes(tag)) await inline(c, ref, partRels, chunks);
         else if (tag === 'oMath' || tag === 'oMathPara') {
-          warnings.add('les équations (gardées en texte simple)');
-          chunks[chunks.length - 1] += `<span>${esc(all(c, 't').map((t) => t.textContent).join(''))}</span>`;
+          const src = WordExtras.EQ.fromOmml(c);
+          chunks[chunks.length - 1] += `<span class="eq" data-eq="${esc(src)}" contenteditable="false">${WordExtras.EQ.html(WordExtras.EQ.parse(src))}</span>`;
         }
       }
     }
@@ -199,15 +234,20 @@ const DOCX = (() => {
       };
       const handle = async (c) => {
         switch (c.localName) {
-          case 't': html += esc(c.textContent).replace(/ {2}/g, '  '); break;
+          case 't': case 'delText': html += esc(c.textContent).replace(/ {2}/g, '  '); break;
           case 'tab': html += '<span class="tab">\t</span>'; break;
           case 'br': if (attr(c, 'type') === 'page') { flush(); chunks.push(''); } else html += '<br>'; break;
           case 'cr': html += '<br>'; break;
           case 'noBreakHyphen': html += '‑'; break;
           case 'sym': html += String.fromCharCode(parseInt(attr(c, 'char'), 16) || 63); break;
-          case 'footnoteReference': {
-            const note = footnotes[attr(c, 'id')];
-            if (note !== undefined) { usedNotes.push(note); html += `<sup>[${usedNotes.length}]</sup>`; }
+          case 'footnoteReference': case 'endnoteReference': {
+            const note = footnotes[(c.localName === 'footnoteReference' ? 'f' : 'e') + attr(c, 'id')];
+            if (note !== undefined) { flush(); chunks[chunks.length - 1] += `<sup class="fn" data-note="${esc(note)}" contenteditable="false"></sup>`; }
+            break;
+          }
+          case 'commentReference': {
+            const id = attr(c, 'id');
+            if (!ranged.has(id)) { flush(); chunks[chunks.length - 1] += `<span class="cmt-s" data-cid="${esc(id)}"></span><span class="cmt-e" data-cid="${esc(id)}"></span>`; ranged.add(id); }
             break;
           }
           case 'drawing': case 'pict': case 'object': {
@@ -343,11 +383,7 @@ const DOCX = (() => {
     }
 
     const body = kid(doc, 'body');
-    let html = await blocks(body, rels);
-    if (usedNotes.length) {
-      warnings.add('les notes de bas de page (placées à la fin du document)');
-      html += '<p>────────</p>' + usedNotes.map((n, i) => `<p style="font-size:9pt">[${i + 1}] ${esc(n)}</p>`).join('');
-    }
+    const html = await blocks(body, rels);
 
     const sect = kid(body, 'sectPr');
     const page = { ...DEFAULT_PAGE };
@@ -355,6 +391,7 @@ const DOCX = (() => {
     if (sz) { page.width = twipMm(num(attr(sz, 'w'), 11906)); page.height = twipMm(num(attr(sz, 'h'), 16838)); }
     const mar = kid(sect, 'pgMar');
     if (mar) for (const k of ['top', 'right', 'bottom', 'left']) page[k] = Math.max(0, twipMm(num(attr(mar, k), 1440)));
+    const columns = Math.max(1, Math.min(6, num(attr(kid(sect, 'cols'), 'num'), 1)));
     if (all(body, 'sectPr').length > 1) warnings.add('les sections multiples (une seule mise en page est gardée)');
 
     let header = '', footer = '', pageNumbers = false;
@@ -372,13 +409,13 @@ const DOCX = (() => {
       if (kind === 'header') header = textValue; else footer = textValue;
       if (all(part, 'blip').length) warnings.add('les images d’en-tête et de pied de page');
     }
-    return { html: html || '<p><br></p>', page, header, footer, pageNumbers, base, warnings: [...warnings] };
+    return { html: html || '<p><br></p>', page, header, footer, pageNumbers, base, columns, comments, warnings: [...warnings] };
   }
 
   const PAGEBREAK = '<div class="pagebreak" contenteditable="false">Saut de page</div>';
 
   // ============ Écriture ============
-  const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"';
+  const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"';
   const BLOCK = new Set(['P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'UL', 'OL', 'LI', 'TABLE', 'PRE', 'HR', 'SECTION', 'ARTICLE', 'FIGURE', 'NAV']);
   const FONT_SIZES = { 1: 8, 2: 10, 3: 12, 4: 14, 5: 18, 6: 24, 7: 36 };
 
@@ -437,7 +474,18 @@ const DOCX = (() => {
   }
 
   async function write(model) {
-    const { root, page = DEFAULT_PAGE, header = '', footer = '', pageNumbers = false, base = { font: 'Calibri', size: 11, line: 1.15, after: 8 }, title = 'Document' } = model;
+    const { root, page = DEFAULT_PAGE, header = '', footer = '', pageNumbers = false, base = { font: 'Calibri', size: 11, line: 1.15, after: 8 }, title = 'Document', columns = 1, comments = [] } = model;
+    const commentById = new Map(comments.map((c) => [String(c.id), c]));
+    const usedComments = [], footnotesOut = [];
+    let revId = 1000, shapeId = 500;
+    const isoNow = () => new Date().toISOString().slice(0, 19) + 'Z';
+    const commentWid = (cid) => {
+      const c = commentById.get(String(cid));
+      if (!c) return null;
+      let i = usedComments.indexOf(c);
+      if (i < 0) { usedComments.push(c); i = usedComments.length - 1; }
+      return i;
+    };
     const zip = new JSZip();
     const rels = [{ id: 'rIdStyles', type: 'styles', target: 'styles.xml' }, { id: 'rIdNum', type: 'numbering', target: 'numbering.xml' }];
     let relId = 0, imageId = 0;
@@ -461,10 +509,22 @@ const DOCX = (() => {
       return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${n}" name="Image ${n}" descr="${esc(img.alt || '')}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${n}" name="Image ${n}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg${n}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
     }
 
+    function shapeXml(node) {
+      const w = parseFloat(node.style.width) || 180, h = parseFloat(node.style.height) || 90;
+      const cx = Math.round(w * 9525), cy = Math.round(h * 9525);
+      const n = ++shapeId;
+      const prst = WordExtras.PRST[node.dataset.kind] || 'rect';
+      const fill = OOXML.hexOf('#' + (node.dataset.fill || '')) || null;
+      const line = OOXML.hexOf('#' + (node.dataset.line || '')) || null;
+      const paras = String(node.dataset.text || '').split('\n').map((l) => `<w:p><w:pPr><w:jc w:val="center"/></w:pPr>${textRun(l, {}, true)}</w:p>`).join('');
+      return `<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${n}" name="Forme ${n}"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="${prst}"><a:avLst/></a:prstGeom>${fill ? `<a:solidFill><a:srgbClr val="${fill}"/></a:solidFill>` : '<a:noFill/>'}<a:ln w="9525">${line ? `<a:solidFill><a:srgbClr val="${line}"/></a:solidFill>` : '<a:noFill/>'}</a:ln></wps:spPr><wps:txbx><w:txbxContent>${paras || '<w:p/>'}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="horz" wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="ctr"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:t></w:t></mc:Fallback></mc:AlternateContent></w:r>`;
+    }
+
     function textRun(textValue, f, pre) {
       const value = pre ? textValue : textValue.replace(/[ \n\r]+/g, ' ');
       if (!value) return '';
-      const parts = value.split(/(\t|\n)/).map((s) => (s === '\t' ? '<w:tab/>' : s === '\n' ? '<w:br/>' : s ? `<w:t xml:space="preserve">${esc(s)}</w:t>` : ''));
+      const tt = f.del ? 'w:delText' : 'w:t';
+      const parts = value.split(/(\t|\n)/).map((s) => (s === '\t' ? '<w:tab/>' : s === '\n' ? '<w:br/>' : s ? `<${tt} xml:space="preserve">${esc(s)}</${tt}>` : ''));
       return `<w:r>${rPrXml(f)}${parts.join('')}</w:r>`;
     }
 
@@ -476,6 +536,25 @@ const DOCX = (() => {
         return !node.nextSibling && (BLOCK.has(node.parentNode.tagName) || /^T[DH]$/.test(node.parentNode.tagName)) ? '' : '<w:r><w:br/></w:r>';
       }
       if (node.tagName === 'IMG') return imageXml(node);
+      const cl = node.classList;
+      if (cl.contains('cmt-s') || cl.contains('cmt-e')) {
+        const id = commentWid(node.dataset.cid);
+        if (id === null) return '';
+        return cl.contains('cmt-s') ? `<w:commentRangeStart w:id="${id}"/>` : `<w:commentRangeEnd w:id="${id}"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="${id}"/></w:r>`;
+      }
+      if (cl.contains('fn')) {
+        footnotesOut.push(node.dataset.note || '');
+        return `<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="${footnotesOut.length}"/></w:r>`;
+      }
+      if ((node.tagName === 'INS' || node.tagName === 'DEL') && cl.contains('tc')) {
+        const t = node.tagName.toLowerCase();
+        const g = { ...f, del: t === 'del' };
+        const inner = Array.from(node.childNodes).map((c) => inlineXml(c, g, pre)).join('');
+        return inner ? `<w:${t} w:id="${++revId}" w:author="${esc(node.dataset.author || 'Auteur')}" w:date="${esc(/^\d{4}-/.test(node.dataset.date || '') ? node.dataset.date : isoNow())}">${inner}</w:${t}>` : '';
+      }
+      if (cl.contains('eq')) return `<m:oMath>${WordExtras.EQ.omml(WordExtras.EQ.parse(node.dataset.eq))}</m:oMath>`;
+      if (cl.contains('mf')) { const n = esc(node.dataset.field || ''); return `<w:fldSimple w:instr=" MERGEFIELD ${n} "><w:r><w:t>«${n}»</w:t></w:r></w:fldSimple>`; }
+      if (cl.contains('shape')) return shapeXml(node);
       if (node.classList.contains('tab')) return `<w:r>${rPrXml(inlineFmt(node, f))}<w:tab/></w:r>`;
       const g = inlineFmt(node, f);
       const content = () => Array.from(node.childNodes).map((c) => inlineXml(c, g, pre)).join('');
@@ -652,6 +731,21 @@ const DOCX = (() => {
     if (state.breakBefore) bodyXml += '<w:p><w:pPr><w:pageBreakBefore/></w:pPr></w:p>';
     if (!bodyXml || bodyXml.endsWith('</w:tbl>')) bodyXml += '<w:p/>';
 
+    function writeNotes() {
+      if (usedComments.length) {
+        zip.file('word/comments.xml', `${OOXML.HEAD}<w:comments ${W}>${usedComments.map((c, i) => `<w:comment w:id="${i}" w:author="${esc(c.author || 'Auteur')}" w:date="${esc(/^\d{4}-/.test(c.date || '') ? c.date : isoNow())}" w:initials="${esc((c.author || 'A').split(/\s+/).map((x) => x[0]).join('').slice(0, 3).toUpperCase())}">${String(c.text || '').split('\n').map((l, k) => `<w:p>${k ? '' : '<w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:annotationRef/></w:r>'}${textRun(l, {}, true)}</w:p>`).join('')}</w:comment>`).join('')}</w:comments>`);
+        rels.push({ id: 'rIdComments', type: 'comments', target: 'comments.xml' });
+        overrides.push(['word/comments.xml', 'wordprocessingml.comments']);
+      }
+      if (footnotesOut.length) {
+        const sep = (id, type, inner) => `<w:footnote w:type="${type}" w:id="${id}"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r>${inner}</w:r></w:p></w:footnote>`;
+        zip.file('word/footnotes.xml', `${OOXML.HEAD}<w:footnotes ${W}>${sep(-1, 'separator', '<w:separator/>')}${sep(0, 'continuationSeparator', '<w:continuationSeparator/>')}${footnotesOut.map((t, i) => `<w:footnote w:id="${i + 1}">${String(t).split('\n').map((l, k) => `<w:p><w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr>${k ? '' : '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>'}${textRun((k ? '' : ' ') + l, {}, true)}</w:p>`).join('')}</w:footnote>`).join('')}</w:footnotes>`);
+        zip.file('word/settings.xml', `${OOXML.HEAD}<w:settings ${W}><w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr></w:settings>`);
+        rels.push({ id: 'rIdFootnotes', type: 'footnotes', target: 'footnotes.xml' }, { id: 'rIdSettings', type: 'settings', target: 'settings.xml' });
+        overrides.push(['word/footnotes.xml', 'wordprocessingml.footnotes'], ['word/settings.xml', 'wordprocessingml.settings']);
+      }
+    }
+
     const overrides = [['word/document.xml', 'wordprocessingml.document.main'], ['word/styles.xml', 'wordprocessingml.styles'], ['word/numbering.xml', 'wordprocessingml.numbering']];
     let refs = '';
     if (header) {
@@ -670,7 +764,8 @@ const DOCX = (() => {
     }
 
     const landscape = page.width > page.height ? ' w:orient="landscape"' : '';
-    zip.file('word/document.xml', `${OOXML.HEAD}<w:document ${W}><w:body>${bodyXml}<w:sectPr>${refs}<w:pgSz w:w="${mmTwip(page.width)}" w:h="${mmTwip(page.height)}"${landscape}/><w:pgMar w:top="${mmTwip(page.top)}" w:right="${mmTwip(page.right)}" w:bottom="${mmTwip(page.bottom)}" w:left="${mmTwip(page.left)}" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>`);
+    zip.file('word/document.xml', `${OOXML.HEAD}<w:document ${W}><w:body>${bodyXml}<w:sectPr>${refs}<w:pgSz w:w="${mmTwip(page.width)}" w:h="${mmTwip(page.height)}"${landscape}/><w:pgMar w:top="${mmTwip(page.top)}" w:right="${mmTwip(page.right)}" w:bottom="${mmTwip(page.bottom)}" w:left="${mmTwip(page.left)}" w:header="708" w:footer="708" w:gutter="0"/>${columns > 1 ? `<w:cols w:num="${columns}" w:space="708"/>` : ''}</w:sectPr></w:body></w:document>`);
+    writeNotes();
 
     const pStyle = (id, name, rpr, ppr = '') => `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr>${ppr}</w:pPr><w:rPr>${rpr}</w:rPr></w:style>`;
     const heading = (n, size, color) => pStyle('Heading' + n, 'heading ' + n, `<w:b/><w:color w:val="${color}"/><w:sz w:val="${size * 2}"/>`, `<w:keepNext/><w:spacing w:before="240" w:after="80"/><w:outlineLvl w:val="${n - 1}"/>`);
@@ -680,6 +775,7 @@ const DOCX = (() => {
       heading(1, 20, '1F4E8C') + heading(2, 16, '1F4E8C') + heading(3, 13, '1F4E8C') + heading(4, 12, '1F4E8C') + heading(5, 11, '1F4E8C') + heading(6, 11, '555555') +
       pStyle('Title', 'Title', '<w:sz w:val="52"/>', '<w:spacing w:after="120"/>') + pStyle('Subtitle', 'Subtitle', '<w:color w:val="5A6270"/><w:sz w:val="28"/>') +
       pStyle('Quote', 'Quote', '<w:i/><w:color w:val="4A5160"/>', '<w:ind w:left="567" w:right="567"/>') + pStyle('ListParagraph', 'List Paragraph', '', '<w:spacing w:after="40"/><w:ind w:left="720"/>') +
+      '<w:style w:type="character" w:styleId="CommentReference"><w:name w:val="annotation reference"/><w:rPr><w:sz w:val="16"/></w:rPr></w:style><w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="FootnoteText"><w:name w:val="footnote text"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:sz w:val="20"/></w:rPr></w:style>' +
       '<w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style>' +
       '<w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/><w:tblPr><w:tblBorders>' + ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((s) => `<w:${s} w:val="single" w:sz="4" w:space="0" w:color="808080"/>`).join('') + '</w:tblBorders></w:tblPr></w:style></w:styles>');
 

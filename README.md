@@ -34,10 +34,12 @@ Traitement de texte, tableur et présentations, pour Windows et Mac. Ouvre et en
 
 Ce logiciel ne reprend **pas toutes** les fonctions de Microsoft Office. Il manque notamment :
 
-- **Texte** : suivi des modifications, commentaires, publipostage, colonnes, sections multiples, notes de bas de page modifiables, équations, zones de texte, formes, affichage page par page à l'écran
-- **Tableur** : macros VBA, tableaux croisés dynamiques, formules matricielles dynamiques, commentaires, protection de feuille, Power Query, et les fonctions au-delà des 160 gérées
+- **Texte** : sections multiples (une seule mise en page est gardée), mise en forme non suivie par le suivi des modifications, suivi limité aux suppressions dans un seul paragraphe
+- **Tableur** : macros VBA, tableaux croisés dynamiques, commentaires de cellules, protection de feuille, Power Query, débordement automatique des formules matricielles dans les cellules voisines (les fonctions matricielles marchent à l'intérieur d'une formule, par ex. `SOMME(FILTRE(...))`)
 - **Présentations** : SmartArt, graphiques, vidéos, sons, dégradés, ombres, effets avancés, modification du masque
 - **Fichiers** : mots de passe et anciens formats `.doc`, `.xls`, `.ppt`
+
+Ajouté dans cette version — **Texte** : commentaires (panneau de révision), notes de bas de page, suivi des modifications (accepter / refuser), colonnes, équations, zones de texte et formes, publipostage depuis un CSV, repères de pages à l'écran. **Tableur** : 252 fonctions (dont `LET`, `TRIER`, `FILTRE`, `UNIQUE`, `SEQUENCE`, `PRODUITMAT`, lois statistiques, conversions) et calculs terme à terme sur les plages.
 
 À l'ouverture, l'appli signale les éléments détectés qu'elle ne sait pas reprendre ; cette détection ne couvre pas tout. Au premier enregistrement par-dessus un fichier ouvert, une copie « (original) » est gardée à côté.
 
@@ -45,4 +47,4 @@ Ce logiciel ne reprend **pas toutes** les fonctions de Microsoft Office. Il manq
 
 Comme pour Mes Devoirs : onglet **Actions** → **Construire Office Suite (Windows + macOS)** → **Run workflow**. Le workflow produit les `.msi` (x64, 32 bits, ARM64) et les `.dmg` (Apple Silicon, Intel), puis publie la release que l'appli utilise pour ses mises à jour.
 
-En développement : `npm install` puis `npm start`. Tests des formules : `npm test`.
+En développement : `npm install` puis `npm start`. Tests des formules : `npm test`. Tests de l'interface du traitement de texte (Playwright) : `node tests/browser.js`.
