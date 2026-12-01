@@ -1,0 +1,47 @@
+{
+  "name": "office-suite",
+  "productName": "Office Suite",
+  "version": "1.0.0",
+  "description": "Traitement de texte, tableur et présentations, compatibles .docx, .xlsx et .pptx",
+  "main": "main.js",
+  "author": "Maxence",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "test": "node tests/run.js",
+    "dist": "electron-builder --win --x64 --ia32 --arm64",
+    "dist:mac": "electron-builder --mac dmg --x64 --arm64"
+  },
+  "dependencies": {
+    "jszip": "^3.10.1"
+  },
+  "build": {
+    "appId": "fr.maxence.officesuite",
+    "productName": "Office Suite",
+    "copyright": "Maxence",
+    "directories": { "output": "dist" },
+    "afterSign": "build/adhoc-sign.js",
+    "files": ["main.js", "preload.js", "updater.js", "downloader.js", "src/**/*", "build/icon.png"],
+    "fileAssociations": [
+      { "ext": "docx", "name": "Document Word", "role": "Editor" },
+      { "ext": "xlsx", "name": "Classeur Excel", "role": "Editor" },
+      { "ext": "pptx", "name": "Présentation PowerPoint", "role": "Editor" }
+    ],
+    "win": { "icon": "build/icon.png", "target": "msi" },
+    "mac": { "icon": "build/icon.png", "target": "dmg", "category": "public.app-category.productivity" },
+    "dmg": { "artifactName": "OfficeSuite-${version}-${arch}.${ext}" },
+    "msi": {
+      "artifactName": "OfficeSuite-${version}-${arch}.${ext}",
+      "oneClick": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Office Suite",
+      "runAfterFinish": true,
+      "warningsAsErrors": false
+    }
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}
