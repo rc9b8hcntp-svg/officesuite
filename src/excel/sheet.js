@@ -11,32 +11,78 @@ const ExcelApp = (() => {
 
   // ============ Calcul ============
   function createCalc(getBook) {
-    let values = new Map(), running = new Set(), sizes = new Map();
+    let values = new Map(), running = new Set(), sizes = new Map(), spills = new Map();
     const sheetIndex = (name, from) => (name === null ? from : getBook().sheets.findIndex((s) => s.name.toLowerCase() === name.toLowerCase()));
+    // Résultats sur plusieurs cellules : map = cellules remplies, areas = taille de chaque formule
+    function spillState(si) {
+      let state = spills.get(si);
+      if (!state) {
+        const pending = new Map();
+        for (const [k, cell] of Object.entries(getBook().sheets[si].cells)) if (cell.f !== undefined && FX.isDynamic(cell.f)) pending.set(k, unkey(k));
+        state = { map: new Map(), areas: new Map(), pending };
+        spills.set(si, state);
+      }
+      return state;
+    }
+    // Une propagation ne va que vers la droite et le bas : seules ces formules peuvent atteindre (r, c)
+    function settle(si, r = Infinity, c = Infinity) {
+      const state = spillState(si);
+      if (!state.pending.size) return state;
+      for (const [k, [a, b]] of [...state.pending]) if (a <= r && b <= c && !running.has(si + ':' + k)) value(si, a, b);
+      return state;
+    }
     function size(si) {
       if (!sizes.has(si)) {
         let r = 0, c = 0;
         for (const k of Object.keys(getBook().sheets[si].cells)) { const [a, b] = unkey(k); if (a > r) r = a; if (b > c) c = b; }
-        sizes.set(si, { r, c });
+        const max = { r, c };
+        sizes.set(si, max);
+        for (const [k, area] of spillState(si).areas) grow(max, unkey(k), area);
+        settle(si);
       }
       return sizes.get(si);
     }
+    const grow = (max, [r, c], area) => { max.r = Math.max(max.r, r + area.h - 1); max.c = Math.max(max.c, c + area.w - 1); };
+    function spread(si, r, c, rows) {
+      const sh = getBook().sheets[si], state = spillState(si);
+      const height = rows.length, width = rows[0].length;
+      if (height * width > 100000) return new FX.Err(FX.E.num);
+      for (let i = 0; i < height; i++) for (let j = 0; j < width; j++) {
+        if (!i && !j) continue;
+        const k = key(r + i, c + j), other = sh.cells[k];
+        if ((other && (other.f !== undefined || (other.v !== undefined && other.v !== ''))) || state.map.has(k)) return new FX.Err(FX.E.spill);
+      }
+      if (sh.merges.some((m) => overlap(m, { r1: r, c1: c, r2: r + height - 1, c2: c + width - 1 }))) return new FX.Err(FX.E.spill);
+      const anchor = key(r, c);
+      for (let i = 0; i < height; i++) for (let j = 0; j < width; j++) if (i || j) state.map.set(key(r + i, c + j), { v: rows[i][j] ?? 0, anchor });
+      state.areas.set(anchor, { h: height, w: width });
+      if (sizes.has(si)) grow(sizes.get(si), [r, c], { h: height, w: width });
+      return rows[0][0] ?? 0;
+    }
     function value(si, r, c) {
-      const cell = getBook().sheets[si]?.cells[key(r, c)];
-      if (!cell) return null;
-      if (cell.f === undefined) return cell.v ?? null;
+      const sh = getBook().sheets[si];
+      const cell = sh?.cells[key(r, c)];
+      if (!cell || (cell.f === undefined && (cell.v === undefined || cell.v === ''))) {
+        if (!sh) return null;
+        const hit = settle(si, r, c).map.get(key(r, c));
+        return hit ? hit.v : cell?.v ?? null;
+      }
+      if (cell.f === undefined) return cell.v;
       const id = si + ':' + key(r, c);
       if (values.has(id)) return values.get(id);
       if (running.has(id)) return new FX.Err(FX.E.cycle);
       running.add(id);
+      const dynamic = FX.isDynamic(cell.f);
       let result;
       try {
         result = FX.evaluate(FX.parse(cell.f), {
-          r, c,
+          r, c, array: dynamic,
           cell: (name, rr, cc) => { const i = sheetIndex(name, si); if (i < 0) throw new FX.Err(FX.E.ref); return value(i, rr, cc); },
           size: (name) => { const i = sheetIndex(name, si); if (i < 0) throw new FX.Err(FX.E.ref); return size(i); },
           name: (n) => getBook().names[n],
+          isFormula: (name, rr, cc) => getBook().sheets[sheetIndex(name, si)]?.cells[key(rr, cc)]?.f !== undefined,
         });
+        if (result && result.rows) result = spread(si, r, c, result.rows);
       } catch (e) {
         result = new FX.Err(e instanceof FX.Err ? e.code : e instanceof RangeError ? FX.E.num : FX.E.val);
         // Fonction non gérée : on garde la valeur calculée par le logiciel d'origine
@@ -44,6 +90,7 @@ const ExcelApp = (() => {
       }
       running.delete(id);
       values.set(id, result);
+      if (dynamic) spillState(si).pending.delete(key(r, c));
       return result;
     }
     // Valeurs d'une plage écrite « Feuil1!$A$1:$A$5 » (graphiques, listes)
@@ -58,7 +105,9 @@ const ExcelApp = (() => {
       }
       return out;
     }
-    return { value, range, size, reset() { values = new Map(); running = new Set(); sizes = new Map(); } };
+    // Toutes les cellules remplies par propagation sur une feuille
+    function spilled(si) { size(si); return settle(si); }
+    return { value, range, size, spilled, reset() { values = new Map(); running = new Set(); sizes = new Map(); spills = new Map(); } };
   }
 
   // ============ Graphiques (SVG) ============
@@ -156,12 +205,34 @@ const ExcelApp = (() => {
     function edit(fn) {
       const before = snapshot();
       fn();
+      if (breaksProtection(before, book)) {
+        book = before;
+        layout = null;
+        refresh();
+        toast('Feuille protégée : retire la protection (onglet Données) pour la modifier.');
+        return false;
+      }
       undoStack.push(before);
       if (undoStack.length > 60) undoStack.shift();
       redoStack = [];
       refresh();
       api.changed();
+      return true;
     }
+    function breaksProtection(before, after) {
+      return before.sheets.some((old) => {
+        if (!old.protected) return false;
+        const now = after.sheets.find((x2) => x2.name === old.name);
+        if (!now || !now.protected) return false;
+        for (const k of new Set([...Object.keys(old.cells), ...Object.keys(now.cells)])) {
+          const a = old.cells[k], z = now.cells[k];
+          if (a?.s?.unlocked && z?.s?.unlocked) continue;
+          if (JSON.stringify(a) !== JSON.stringify(z)) return true;
+        }
+        return ['merges', 'cols', 'rows', 'objects', 'cond', 'valid', 'comments'].some((p) => JSON.stringify(old[p]) !== JSON.stringify(now[p]));
+      });
+    }
+    const locked = (r, c) => !!sheet().protected && !cellAt(r, c)?.s?.unlocked;
     function history(from, to) {
       if (!from.length) return;
       to.push(snapshot());
@@ -288,6 +359,8 @@ const ExcelApp = (() => {
       const nodes = [];
       const b = box();
       const done = new Set();
+      const spill = calc.spilled(book.active).map;
+      const filled = (r, c) => !!cellAt(r, c) || spill.has(key(r, c));
       const cellNode = (r, c) => {
         const m = mergeAt(r, c);
         if (m) { const id = m.r1 + ':' + m.c1; if (done.has(id)) return; done.add(id); r = m.r1; c = m.c1; }
@@ -295,7 +368,7 @@ const ExcelApp = (() => {
         const width = m ? x[Math.min(m.c2 + 1, cols)] - x[c] : x[c + 1] - x[c];
         const height = m ? y[Math.min(m.r2 + 1, rows)] - y[r] : y[r + 1] - y[r];
         let css = `left:${left(c)}px;top:${topOf(r)}px;width:${width}px;height:${height}px;z-index:${zOf(r, c)};`;
-        const out = cell ? display(r, c) : { text: '', v: null };
+        const out = cell || spill.has(key(r, c)) ? display(r, c) : { text: '', v: null };
         const sty = cell?.s || {};
         const look = sh.cond.length ? conditional(r, c, out.v) : null;
         const fill = look?.fill || sty.fill;
@@ -315,12 +388,13 @@ const ExcelApp = (() => {
         if (typeof out.v === 'number' && text.length * 6.4 > width) text = !sty.fmt ? (String(+out.v.toPrecision(Math.max(1, Math.floor(width / 8) - 1))).replace('.', ',')) : '#'.repeat(Math.max(1, Math.floor(width / 9)));
         if (typeof out.v === 'string' && !sty.wrap && !m && align === 'left' && text.length * 6.4 > width) {
           let extra = 0;
-          for (let k2 = c + 1; k2 < cols && !cellAt(r, k2) && extra + width < text.length * 7; k2++) extra += x[k2 + 1] - x[k2];
+          for (let k2 = c + 1; k2 < cols && !filled(r, k2) && extra + width < text.length * 7; k2++) extra += x[k2 + 1] - x[k2];
           if (extra) css += `width:${width + extra}px;border-right-color:transparent;z-index:${zOf(r, c) + 0.5 | 0};background:${fill ? '#' + fill : '#fff'};`;
         }
-        const node = h('div.cell' + (sty.wrap ? '.wrap' : ''), { style: css }, h('span', {}, text));
+        const note = sh.comments?.[key(r, c)];
+        const node = h('div.cell' + (sty.wrap ? '.wrap' : '') + (note ? '.noted' : ''), { style: css, title: note || null }, h('span', {}, text));
         node.dataset.r = r; node.dataset.c = c;
-        if (out.v instanceof FX.Err) node.title = out.v.code === FX.E.cycle ? 'Référence circulaire' : 'Erreur de formule';
+        if (out.v instanceof FX.Err) node.title = out.v.code === FX.E.cycle ? 'Référence circulaire' : out.v.code === FX.E.spill ? 'Le résultat a besoin de cellules voisines vides' : 'Erreur de formule';
         nodes.push(node);
       };
       for (const r of vr) for (const c of vc) cellNode(r, c);
@@ -331,6 +405,9 @@ const ExcelApp = (() => {
         const x1 = left(area.c1), y1 = topOf(area.r1), x2 = left(c2) + x[c2 + 1] - x[c2], y2 = topOf(r2) + y[r2 + 1] - y[r2];
         nodes.push(h('div.' + cls, { style: `left:${x1}px;top:${y1}px;width:${Math.max(0, x2 - x1)}px;height:${Math.max(0, y2 - y1)}px;z-index:${zOf(area.r1, area.c1) + 1}` }, cls === 'selection' ? h('div.fill-handle') : null));
       };
+      const origin = spill.get(key(sel.r, sel.c))?.anchor || key(sel.r, sel.c);
+      const area = calc.spilled(book.active).areas.get(origin);
+      if (area) { const [ar, ac] = unkey(origin); rect({ r1: ar, c1: ac, r2: ar + area.h - 1, c2: ac + area.w - 1 }, 'spill-area'); }
       rect(b, 'selection');
       rect(mergeAt(sel.r, sel.c) || { r1: sel.r, c1: sel.c, r2: sel.r, c2: sel.c }, 'active-cell');
       if (clipboard && clipboard.si === book.active) rect(clipboard.box, 'copied');
@@ -372,10 +449,12 @@ const ExcelApp = (() => {
 
     function updateBars() {
       nameBox.value = FX.addr(sel.r, sel.c);
-      if (!editing) formulaInput.value = inputText(sel.r, sel.c);
+      const from = calc.spilled(book.active).map.get(key(sel.r, sel.c));
+      formulaInput.classList.toggle('ghost', !!from && !editing);
+      if (!editing) formulaInput.value = from && !cellAt(sel.r, sel.c)?.f ? inputText(...unkey(from.anchor)) : inputText(sel.r, sel.c);
       const b = box(), list = [];
       let filled = 0;
-      for (const k of Object.keys(sheet().cells)) {
+      for (const k of new Set([...Object.keys(sheet().cells), ...calc.spilled(book.active).map.keys()])) {
         const [r, c] = unkey(k);
         if (!inBox(b, r, c)) continue;
         const v = calc.value(book.active, r, c);
@@ -450,6 +529,7 @@ const ExcelApp = (() => {
       if (editing) return;
       const m = mergeAt(sel.r, sel.c);
       const r = m ? m.r1 : sel.r, c = m ? m.c1 : sel.c;
+      if (locked(r, c)) { toast('Cette cellule est protégée.'); return; }
       const input = h('input.cell-editor', { spellcheck: false, 'aria-label': 'Saisie' });
       editing = { r, c, input, si: book.active, point: null, quick: initial !== undefined };
       input.value = initial ?? inputText(r, c);
@@ -677,9 +757,13 @@ const ExcelApp = (() => {
         const line = [], row = [];
         for (let c = b.c1; c <= b.c2; c++) {
           const cell = cellAt(r, c);
-          line.push(cell ? display(r, c).text : '');
+          const from = calc.spilled(book.active).map.get(key(r, c));
+          line.push(cell || from ? display(r, c).text : '');
           const v = calc.value(book.active, r, c);
-          row.push(cell ? { ...structuredClone(cell), shown: v instanceof FX.Err ? v.code : v } : null);
+          const shown = v instanceof FX.Err ? v.code : v;
+          // Une cellule propagée n'est copiée en valeur que si sa formule n'est pas copiée aussi
+          if (from && !inBox(b, ...unkey(from.anchor))) row.push({ ...structuredClone(cell || {}), v: shown, shown });
+          else row.push(cell ? { ...structuredClone(cell), shown } : null);
         }
         lines.push(line.join('\t'));
         cells.push(row);
@@ -848,6 +932,13 @@ const ExcelApp = (() => {
           if (p[idx] !== null) cells[key(...p)] = cell;
         }
         sh.cells = cells;
+        const comments = {};
+        for (const [k, note] of Object.entries(sh.comments || {})) {
+          const p = unkey(k);
+          p[idx] = moveIndex(p[idx]);
+          if (p[idx] !== null) comments[key(...p)] = note;
+        }
+        sh.comments = comments;
         for (const prop of axis === 'r' ? ['rows', 'hiddenRows'] : ['cols', 'hiddenCols']) {
           const next = {};
           for (const [i, v] of Object.entries(sh[prop])) { const j = moveIndex(+i); if (j !== null) next[j] = v; }
@@ -1009,6 +1100,163 @@ const ExcelApp = (() => {
       edit(() => { book.names[name] = absolute(b.r1, b.c1, b.r2, b.c2); });
     }
 
+    // ---------- Commentaires et protection ----------
+    async function commentDialog() {
+      const k = key(sel.r, sel.c), old = sheet().comments?.[k] || '';
+      const v = await dialog(`Commentaire de ${FX.addr(sel.r, sel.c)}`, [{ name: 'text', label: 'Texte (laisser vide pour supprimer)', type: 'textarea', value: old }]);
+      if (!v) return;
+      edit(() => {
+        sheet().comments = { ...sheet().comments };
+        if (v.text.trim()) sheet().comments[k] = v.text.trim(); else delete sheet().comments[k];
+      });
+      scroller.focus();
+    }
+    function toggleProtection() {
+      commit();
+      const on = !sheet().protected;
+      edit(() => { sheet().protected = on; });
+      toast(on ? 'Feuille protégée. Les cellules déverrouillées restent modifiables.' : 'Protection retirée.');
+    }
+    function toggleLock() {
+      if (sheet().protected) { toast('Retire d’abord la protection de la feuille.'); return; }
+      const on = !cellAt(sel.r, sel.c)?.s?.unlocked;
+      setStyle({ unlocked: on });
+      toast(on ? 'Cellules déverrouillées : modifiables même quand la feuille est protégée.' : 'Cellules verrouillées.');
+    }
+
+    // ---------- Outils de données ----------
+    const rowCells = (r, b) => Array.from({ length: b.c2 - b.c1 + 1 }, (_, j) => cellAt(r, b.c1 + j));
+    async function removeDuplicates() {
+      commit();
+      const b = dataBlock();
+      const v = await dialog('Supprimer les doublons', [{ name: 'header', label: 'La première ligne contient les titres', type: 'checkbox', value: looksLikeHeader(b) }], { message: `Plage ${XLSX.rangeText(b)} : les lignes identiques ne sont gardées qu’une fois.` });
+      if (!v) return;
+      const start = b.r1 + (v.header ? 1 : 0), seen = new Set(), kept = [];
+      for (let r = start; r <= b.r2; r++) {
+        const id = JSON.stringify(rowCells(r, b).map((_, j) => { const x2 = calc.value(book.active, r, b.c1 + j); return typeof x2 === 'string' ? x2.toLowerCase() : x2; }));
+        if (!seen.has(id)) { seen.add(id); kept.push({ r, cells: structuredClone(rowCells(r, b)) }); }
+      }
+      const removed = b.r2 - start + 1 - kept.length;
+      if (!removed) { toast('Aucun doublon.'); return; }
+      const done = edit(() => {
+        for (let r = start; r <= b.r2; r++) {
+          const row = kept[r - start];
+          for (let j = 0; j <= b.c2 - b.c1; j++) {
+            const k = key(r, b.c1 + j), cell = row?.cells[j];
+            if (!cell) { delete sheet().cells[k]; continue; }
+            if (cell.f !== undefined) { cell.f = FX.shift(cell.f, r - row.r, 0); delete cell.cached; }
+            sheet().cells[k] = cell;
+          }
+        }
+      });
+      if (done) toast(`${removed} doublon(s) supprimé(s)`);
+    }
+    async function textToColumns() {
+      commit();
+      const b = box(), max = calc.size(book.active);
+      const c = b.c1, r1 = b.r1, r2 = Math.min(b.r2, max.r);
+      const v = await dialog('Convertir en colonnes', [
+        { name: 'sep', label: 'Séparateur', type: 'select', options: [[';', 'Point-virgule'], [',', 'Virgule'], ['\t', 'Tabulation'], [' ', 'Espace'], ['other', 'Autre']] },
+        { name: 'other', label: 'Autre séparateur' }], { message: `Colonne ${FX.colName(c)} : le texte est réparti dans les colonnes de droite.` });
+      if (!v) return;
+      const sep = v.sep === 'other' ? v.other : v.sep === '\\t' || v.sep === '\t' ? '\t' : v.sep;
+      if (!sep) return;
+      const parts = [];
+      for (let r = r1; r <= r2; r++) { const x2 = calc.value(book.active, r, c); if (typeof x2 === 'string' && x2.includes(sep)) parts.push([r, x2.split(sep)]); }
+      if (!parts.length) { toast('Aucune cellule de la sélection ne contient ce séparateur.'); return; }
+      const overwrites = parts.some(([r, list]) => list.some((_, j) => j && inputText(r, c + j) !== ''));
+      if (overwrites && !(await dialog('Remplacer les données ?', [], { message: 'Des cellules à droite contiennent déjà quelque chose.', ok: 'Remplacer' }))) return;
+      // Un morceau commençant par = reste du texte : il ne doit pas devenir une formule
+      edit(() => parts.forEach(([r, list]) => list.forEach((part, j) => { const t = part.trim(); setInput(r, c + j, t.startsWith('=') ? "'" + t : t); })));
+    }
+    function pivotSheet(b, rowCol, colCol, valueCol, fn) {
+      const source = sheet();
+      const abs = (col) => `${FX.quoteSheet(source.name)}!$${FX.colName(col)}$${b.r1 + 2}:$${FX.colName(col)}$${b.r2 + 1}`;
+      const labels = (col) => {
+        const set = new Map();
+        for (let r = b.r1 + 1; r <= b.r2; r++) { const x2 = calc.value(book.active, r, col); if (x2 !== null && x2 !== '' && !(x2 instanceof FX.Err)) set.set(String(x2).toLowerCase(), x2); }
+        return [...set.values()].sort(FX.compare);
+      };
+      const rowLabels = labels(rowCol), colLabels = colCol === null ? [] : labels(colCol);
+      if (!rowLabels.length || rowLabels.length > 1000 || colLabels.length > 100) { toast('Il faut entre 1 et 1000 lignes et au plus 100 colonnes différentes.'); return false; }
+      const title = (col) => String(calc.value(book.active, b.r1, col) ?? FX.colName(col));
+      const [fname, flabel] = { SUM: ['SUMIFS', 'Somme'], COUNT: ['COUNTIFS', 'Nombre'], AVERAGE: ['AVERAGEIFS', 'Moyenne'], MAX: ['MAXIFS', 'Maximum'], MIN: ['MINIFS', 'Minimum'] }[fn];
+      const formula = (criteria) => {
+        const list = criteria.map(([col, ref]) => `${abs(col)},${ref}`).join(',');
+        if (fname === 'COUNTIFS') return `COUNTIFS(${list || `${abs(valueCol)},"<>"`})`;
+        if (!list) return `${fn}(${abs(valueCol)})`;
+        return `IFERROR(${fname}(${abs(valueCol)},${list}),"")`;
+      };
+      return edit(() => {
+        const out = XLSX.blankSheet(uniqueName('Synthèse'));
+        const bold = { b: true, fill: 'DCE6F7' };
+        const put = (r, c, cell) => { out.cells[key(r, c)] = cell; };
+        const width = colLabels.length || 1;
+        put(0, 0, { v: title(rowCol), s: bold });
+        if (colLabels.length) colLabels.forEach((label, j) => put(0, j + 1, { v: label, s: bold }));
+        else put(0, 1, { v: `${flabel} de ${title(valueCol)}`, s: bold });
+        if (colLabels.length) put(0, width + 1, { v: 'Total', s: bold });
+        rowLabels.forEach((label, i) => {
+          put(i + 1, 0, { v: label });
+          for (let j = 0; j < width; j++) put(i + 1, j + 1, { f: formula([[rowCol, `$A${i + 2}`], ...(colLabels.length ? [[colCol, `${FX.colName(j + 1)}$1`]] : [])]) });
+          if (colLabels.length) put(i + 1, width + 1, { f: formula([[rowCol, `$A${i + 2}`]]), s: { b: true } });
+        });
+        const last = rowLabels.length + 1;
+        put(last, 0, { v: 'Total', s: bold });
+        for (let j = 0; j < width; j++) put(last, j + 1, { f: formula(colLabels.length ? [[colCol, `${FX.colName(j + 1)}$1`]] : []), s: bold });
+        if (colLabels.length) put(last, width + 1, { f: formula([]), s: bold });
+        out.cols[0] = 160;
+        for (let j = 1; j <= width + 1; j++) out.cols[j] = 120;
+        book.sheets.splice(book.active + 1, 0, out);
+        book.active += 1;
+        sel = { r: 0, c: 0, r2: 0, c2: 0 };
+        layout = null;
+      });
+    }
+    async function pivotDialog() {
+      commit();
+      const b = dataBlock();
+      if (b.r2 <= b.r1) { toast('Place le curseur dans un tableau avec une ligne de titres.'); return; }
+      const columns = Array.from({ length: b.c2 - b.c1 + 1 }, (_, j) => [String(b.c1 + j), String(calc.value(book.active, b.r1, b.c1 + j) ?? FX.colName(b.c1 + j))]);
+      const numeric = columns.find(([c]) => typeof calc.value(book.active, b.r1 + 1, +c) === 'number');
+      const v = await dialog('Tableau de synthèse', [
+        { name: 'row', label: 'Lignes', type: 'select', options: columns },
+        { name: 'col', label: 'Colonnes', type: 'select', options: [['', '(aucune)'], ...columns] },
+        { name: 'val', label: 'Valeurs', type: 'select', options: columns, value: numeric?.[0] },
+        { name: 'fn', label: 'Calcul', type: 'select', options: [['SUM', 'Somme'], ['COUNT', 'Nombre de lignes'], ['AVERAGE', 'Moyenne'], ['MAX', 'Maximum'], ['MIN', 'Minimum']] }],
+      { message: `Données : ${XLSX.rangeText(b)}. La synthèse est créée dans une nouvelle feuille.`, ok: 'Créer' });
+      if (v) pivotSheet(b, +v.row, v.col === '' ? null : +v.col, +v.val, v.fn);
+    }
+    // Cherche la valeur d'une cellule pour qu'une formule atteigne un objectif
+    function seek(target, goal, variable) {
+      const si = book.active, k = key(variable.r, variable.c);
+      const before = sheet().cells[k];
+      const attempt = (x2) => { sheet().cells[k] = { ...before, v: x2 }; calc.reset(); const out = calc.value(si, target.r, target.c); return typeof out === 'number' ? out - goal : NaN; };
+      let x0 = typeof before?.v === 'number' ? before.v : 0, y0 = attempt(x0);
+      let x1 = x0 === 0 ? 1 : x0 * 1.01, found = null;
+      for (let i = 0; i < 100 && found === null; i++) {
+        const y1 = attempt(x1);
+        if (Math.abs(y1) < 1e-11 || (Math.abs(y1) < 1e-6 && Math.abs(x1 - x0) < 1e-12 * Math.max(1, Math.abs(x1)))) found = x1;
+        else if (!Number.isFinite(y1) || y1 === y0) x1 = x1 * 2 + 1;
+        else { const next = x1 - (y1 * (x1 - x0)) / (y1 - y0); x0 = x1; y0 = y1; x1 = next; }
+      }
+      // Une solution ronde est préférée quand elle convient aussi bien
+      if (found !== null) { const neat = +found.toFixed(7); if (Math.abs(attempt(neat)) < 1e-9) found = neat; }
+      if (before) sheet().cells[k] = before; else delete sheet().cells[k];
+      calc.reset();
+      return found === null ? null : +found.toPrecision(12);
+    }
+    async function goalDialog() {
+      commit();
+      const v = await dialog('Valeur cible', [{ name: 'cell', label: 'Cellule à définir (avec une formule)', value: FX.addr(sel.r, sel.c) }, { name: 'goal', label: 'Valeur à atteindre' }, { name: 'by', label: 'Cellule à modifier' }], { ok: 'Chercher' });
+      if (!v) return;
+      const target = FX.parseRef(v.cell.trim()), by = FX.parseRef(v.by.trim()), goal = FX.parseNumber(v.goal);
+      if (!target || !by || goal === null || cellAt(target.r, target.c)?.f === undefined || cellAt(by.r, by.c)?.f !== undefined) { toast('Il faut une cellule avec formule, un nombre, et une cellule à modifier sans formule.'); return; }
+      const found = seek(target, goal, by);
+      if (found === null) { toast('Aucune solution trouvée.'); refresh(); return; }
+      if (edit(() => { sheet().cells[key(by.r, by.c)] = { ...cellAt(by.r, by.c), v: found }; })) toast(`Solution : ${FX.addr(by.r, by.c)} = ${FX.general(found).replace('.', ',')}`);
+    }
+
     // ---------- Feuilles ----------
     function switchSheet(i) {
       if (i === book.active) return;
@@ -1072,11 +1320,11 @@ const ExcelApp = (() => {
       if (r < sel.r - 1) ref = XLSX.rangeText({ r1: r + 1, r2: sel.r - 1, c1: sel.c, c2: sel.c });
       else { let c = sel.c - 1; while (c >= 0 && isNum(sel.r, c)) c--; if (c < sel.c - 1) ref = XLSX.rangeText({ r1: sel.r, r2: sel.r, c1: c + 1, c2: sel.c - 1 }); }
       startEdit('=' + FX.toLocal(`${fn}()`).replace('()', `(${ref})`));
-      editing.quick = false;
+      if (editing) editing.quick = false;
     }
     async function functionDialog() {
       const v = await dialog('Insérer une fonction', [{ name: 'fn', label: `Fonction (${FX.functionNames().length} disponibles)`, type: 'select', options: FX.functionNames() }]);
-      if (v) { startEdit(`=${v.fn}(`); editing.quick = false; }
+      if (v) { startEdit(`=${v.fn}(`); if (editing) editing.quick = false; }
     }
 
     nameBox.addEventListener('keydown', (e) => {
@@ -1090,7 +1338,7 @@ const ExcelApp = (() => {
       sel.r2 = b.r2; sel.c2 = b.c2;
       draw(); updateBars(); scroller.focus();
     });
-    formulaInput.addEventListener('focus', () => { if (!editing) { startEdit(undefined, true); editing.quick = false; } });
+    formulaInput.addEventListener('focus', () => { if (!editing) { startEdit(undefined, true); if (editing) editing.quick = false; else formulaInput.blur(); } });
     formulaInput.addEventListener('input', () => { if (editing) { editing.input.value = formulaInput.value; editing.point = null; } });
     formulaInput.addEventListener('keydown', (e) => { if (!editing) return; if (['Enter', 'Escape', 'Tab'].includes(e.key)) { editorKeys(e); formulaInput.blur(); scroller.focus(); } });
 
@@ -1113,9 +1361,11 @@ const ExcelApp = (() => {
         ['Nombre', [{ title: 'Format de nombre', width: 150, options: FORMATS, action: (v) => setStyle({ fmt: v || null }) }, b_('+,0', 'Ajouter une décimale', () => decimals(1)), b_('−,0', 'Retirer une décimale', () => decimals(-1))]],
         ['Édition', [{ label: 'Σ Somme', menu: [['Somme', 'SUM'], ['Moyenne', 'AVERAGE'], ['Nombre', 'COUNT'], ['Maximum', 'MAX'], ['Minimum', 'MIN']].map(([label, fn]) => ({ label, action: () => autoSum(fn) })) }, b_('Rechercher', 'Rechercher et remplacer (Ctrl+F)', findDialog)]],
       ],
-      Insertion: [['Objets', [b_('Graphique', '', insertChart), b_('Image', '', insertImage), b_('Fonction', '', functionDialog)]]],
+      Insertion: [['Objets', [b_('Graphique', '', insertChart), b_('Image', '', insertImage), b_('Fonction', '', functionDialog), b_('Commentaire', 'Ajouter, modifier ou supprimer le commentaire de la cellule', commentDialog)]], ['Synthèse', [b_('Tableau de synthèse', 'Regroupe et calcule les données dans une nouvelle feuille', pivotDialog)]]],
       Données: [
         ['Trier et filtrer', [b_('Trier A→Z', '', () => sort(false)), b_('Trier Z→A', '', () => sort(true)), b_('Filtre', 'Activer ou retirer le filtre', toggleFilter)]],
+        ['Outils', [b_('Doublons', 'Supprimer les doublons', removeDuplicates), b_('Convertir', 'Répartir un texte dans plusieurs colonnes', textToColumns), b_('Valeur cible', '', goalDialog)]],
+        ['Protection', [b_('Protéger la feuille', 'Activer ou retirer la protection', toggleProtection), b_('Verrouillage', 'Verrouiller ou déverrouiller les cellules sélectionnées', toggleLock)]],
         ['Règles', [b_('Mise en forme conditionnelle', '', conditionalDialog), b_('Retirer les règles', '', () => edit(() => { sheet().cond = []; })), b_('Liste déroulante', '', validationDialog), b_('Noms', 'Noms définis', namesDialog)]],
       ],
       Affichage: [['Affichage', [
@@ -1137,7 +1387,7 @@ const ExcelApp = (() => {
     // Grille imprimable (valeurs affichées)
     function printContent() {
       commit();
-      const m = calc.size(book.active), sh = sheet();
+      const m = calc.size(book.active), sh = sheet(), spill = calc.spilled(book.active).map;
       const table = h('table.print-sheet');
       const skip = new Set();
       for (let r = 0; r <= m.r; r++) {
@@ -1146,7 +1396,7 @@ const ExcelApp = (() => {
         for (let c = 0; c <= m.c; c++) {
           if (sh.hiddenCols[c] || skip.has(key(r, c))) continue;
           const sty = cellAt(r, c)?.s || {};
-          const td = h('td', { style: `width:${sh.cols[c] || DEF_W}px;${sty.b ? 'font-weight:700;' : ''}${sty.i ? 'font-style:italic;' : ''}${sty.fill ? `background:#${sty.fill};` : ''}${sty.color ? `color:#${sty.color};` : ''}text-align:${sty.h || (typeof calc.value(book.active, r, c) === 'number' ? 'right' : 'left')}` }, cellAt(r, c) ? display(r, c).text : '');
+          const td = h('td', { style: `width:${sh.cols[c] || DEF_W}px;${sty.b ? 'font-weight:700;' : ''}${sty.i ? 'font-style:italic;' : ''}${sty.fill ? `background:#${sty.fill};` : ''}${sty.color ? `color:#${sty.color};` : ''}text-align:${sty.h || (typeof calc.value(book.active, r, c) === 'number' ? 'right' : 'left')}` }, cellAt(r, c) || spill.has(key(r, c)) ? display(r, c).text : '');
           const merged = mergeAt(r, c);
           if (merged) { td.colSpan = merged.c2 - merged.c1 + 1; td.rowSpan = merged.r2 - merged.r1 + 1; for (let i = merged.r1; i <= merged.r2; i++) for (let j = merged.c1; j <= merged.c2; j++) skip.add(key(i, j)); }
           tr.append(td);
@@ -1180,16 +1430,16 @@ const ExcelApp = (() => {
         commit();
         calc.reset();
         if (ext === 'csv') {
-          const m = calc.size(book.active), rows = [];
-          for (let r = 0; r <= m.r; r++) rows.push(Array.from({ length: m.c + 1 }, (_, c) => (cellAt(r, c) ? display(r, c).text.replace(/ /g, '') : '')));
+          const m = calc.size(book.active), spill = calc.spilled(book.active).map, rows = [];
+          for (let r = 0; r <= m.r; r++) rows.push(Array.from({ length: m.c + 1 }, (_, c) => (cellAt(r, c) || spill.has(key(r, c)) ? display(r, c).text.replace(/ /g, '') : '')));
           return new TextEncoder().encode(XLSX.toCSV(rows));
         }
-        return XLSX.write(book, { title, valueOf: calc.value, values: calc.range });
+        return XLSX.write(book, { title, valueOf: calc.value, values: calc.range, spilled: calc.spilled });
       },
       print: printContent,
       key(e) { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); findDialog(); } },
       // pour les tests
-      debug: { get book() { return book; }, calc, set: (r, c, t) => edit(() => setInput(r, c, t)), text: (r, c) => display(r, c).text, select, structure },
+      debug: { get book() { return book; }, calc, seek, pivot: pivotSheet, protect: toggleProtection, set: (r, c, t) => edit(() => setInput(r, c, t)), text: (r, c) => display(r, c).text, select, structure },
     };
   }
   return { mount, createCalc, drawChart };

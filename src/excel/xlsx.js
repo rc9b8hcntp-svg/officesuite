@@ -4,10 +4,10 @@ const XLSX = (() => {
   const { esc, kids, kid, all, attr, rattr, num } = OOXML;
   const BUILTIN = { 1: '0', 2: '0.00', 3: '#,##0', 4: '#,##0.00', 5: '#,##0 €', 6: '#,##0 €', 7: '#,##0.00 €', 8: '#,##0.00 €', 9: '0%', 10: '0.00%', 11: '0.00E+00', 14: 'dd/mm/yyyy', 15: 'd-mmm-yy', 16: 'd-mmm', 17: 'mmm-yy', 18: 'h:mm AM/PM', 19: 'h:mm:ss AM/PM', 20: 'h:mm', 21: 'h:mm:ss', 22: 'dd/mm/yyyy hh:mm', 37: '#,##0', 38: '#,##0;[Red]-#,##0', 39: '#,##0.00', 40: '#,##0.00;[Red]-#,##0.00', 44: '#,##0.00 €', 45: 'mm:ss', 46: '[h]:mm:ss', 47: 'mm:ss', 48: '0.0E+0', 49: '@' };
   const INDEXED = { 0: '000000', 1: 'FFFFFF', 2: 'FF0000', 3: '00FF00', 4: '0000FF', 5: 'FFFF00', 6: 'FF00FF', 7: '00FFFF', 8: '000000', 9: 'FFFFFF', 10: 'FF0000', 11: '00FF00', 12: '0000FF', 13: 'FFFF00', 22: 'C0C0C0', 23: '808080' };
-  const NEWER = new Set(['XLOOKUP', 'XMATCH', 'IFS', 'SWITCH', 'CONCAT', 'TEXTJOIN', 'MAXIFS', 'MINIFS', 'STDEV.S', 'STDEV.P', 'VAR.S', 'VAR.P', 'IFNA', 'DAYS', 'XOR']);
+  const NEWER = new Set(['XLOOKUP', 'XMATCH', 'IFS', 'SWITCH', 'CONCAT', 'TEXTJOIN', 'MAXIFS', 'MINIFS', 'STDEV.S', 'STDEV.P', 'VAR.S', 'VAR.P', 'IFNA', 'DAYS', 'XOR', 'LET', 'FILTER', 'SORT', 'SORTBY', 'UNIQUE', 'SEQUENCE', 'RANDARRAY', 'VSTACK', 'HSTACK', 'TAKE', 'DROP', 'CHOOSEROWS', 'CHOOSECOLS', 'TOCOL', 'TOROW', 'WRAPROWS', 'WRAPCOLS', 'EXPAND', 'TEXTBEFORE', 'TEXTAFTER', 'TEXTSPLIT', 'ARRAYTOTEXT', 'VALUETOTEXT', 'CEILING.MATH', 'FLOOR.MATH', 'CEILING.PRECISE', 'FLOOR.PRECISE', 'COMBINA', 'ARABIC', 'BASE', 'DECIMAL', 'ISOWEEKNUM', 'UNICHAR', 'UNICODE', 'NUMBERVALUE', 'ACOSH', 'BITAND', 'BITOR', 'BITXOR', 'BITLSHIFT', 'BITRSHIFT', 'PDURATION', 'RRI', 'ISFORMULA', 'MUNIT', 'AGGREGATE', 'COVARIANCE.P', 'COVARIANCE.S', 'NORM.DIST', 'NORM.INV', 'NORM.S.DIST', 'NORM.S.INV', 'BINOM.DIST', 'POISSON.DIST', 'EXPON.DIST', 'CONFIDENCE.NORM', 'PERCENTRANK.INC', 'RANK.EQ', 'RANK.AVG', 'MODE.SNGL', 'PERCENTILE.INC', 'QUARTILE.INC', 'FORECAST.LINEAR']);
   const CHART_COLORS = ['3267E3', 'E8833A', '14855A', '8E55C7', 'D14343', '1B9AAA', 'B58B00', '5C6B7A'];
 
-  const blankSheet = (name) => ({ name, cells: {}, cols: {}, rows: {}, merges: [], freeze: { r: 0, c: 0 }, objects: [], cond: [], valid: [], filter: null, hiddenRows: {}, hiddenCols: {} });
+  const blankSheet = (name) => ({ name, cells: {}, cols: {}, rows: {}, merges: [], freeze: { r: 0, c: 0 }, objects: [], cond: [], valid: [], filter: null, hiddenRows: {}, hiddenCols: {}, comments: {}, protected: false });
   const key = (r, c) => r + ',' + c;
   const rangeText = (b) => FX.addr(b.r1, b.c1) + (b.r1 === b.r2 && b.c1 === b.c2 ? '' : ':' + FX.addr(b.r2, b.c2));
   const isTrue = (el) => !!el && !['0', 'false'].includes(attr(el, 'val') || '1');
@@ -27,7 +27,7 @@ const XLSX = (() => {
     const names = Object.keys(zip.files);
     if (names.some((p) => /vbaProject/.test(p))) warnings.add('les macros VBA');
     if (names.some((p) => /pivotTable/.test(p))) warnings.add('les tableaux croisés dynamiques (seules leurs valeurs restent)');
-    if (names.some((p) => /comments\d*\.xml$/.test(p))) warnings.add('les commentaires de cellules');
+    if (names.some((p) => /threadedComment/.test(p))) warnings.add('les réponses aux commentaires (le texte est gardé en commentaire simple)');
     if (names.some((p) => /\/tables\/table/.test(p))) warnings.add('les « tableaux » structurés (les cellules restent)');
 
     const color = (el) => {
@@ -85,12 +85,13 @@ const XLSX = (() => {
       const v = attr(al, 'vertical');
       if (v === 'top' || v === 'center') o.v = v;
       if (attr(al, 'wrapText') === '1' || attr(al, 'wrapText') === 'true') o.wrap = true;
+      if (['0', 'false'].includes(attr(kid(x, 'protection'), 'locked'))) o.unlocked = true;
       return Object.keys(o).length ? o : null;
     });
     const dxfs = kids(kid(st, 'dxfs'), 'dxf').map((d) => ({ fill: color(kid(d, 'fill', 'patternFill', 'bgColor')) || color(kid(d, 'fill', 'patternFill', 'fgColor')), color: color(kid(d, 'font', 'color')) }));
 
     const date1904 = ['1', 'true'].includes(attr(kid(wb, 'workbookPr'), 'date1904'));
-    const cleanF = (f) => f.replace(/_xlfn\.(_xlws\.)?/g, '');
+    const cleanF = (f) => f.replace(/_xlfn\.(_xlws\.)?|_xlpm\./g, '');
 
     const sheets = [];
     const sheetEls = kids(kid(wb, 'sheets'), 'sheet');
@@ -115,7 +116,7 @@ const XLSX = (() => {
         }
       }
 
-      const masters = {};
+      const masters = {}, arrays = [];
       let rowIndex = -1;
       for (const row of kids(kid(ws, 'sheetData'), 'row')) {
         rowIndex = attr(row, 'r') ? num(attr(row, 'r')) - 1 : rowIndex + 1;
@@ -141,7 +142,13 @@ const XLSX = (() => {
             if (fEl.textContent) {
               f = cleanF(fEl.textContent);
               if (attr(fEl, 't') === 'shared') masters[si] = { f, r: rowIndex, c: colIndex };
-              if (attr(fEl, 't') === 'array') warnings.add('les formules matricielles');
+              if (attr(fEl, 't') === 'array') {
+                const area = FX.parseRange(attr(fEl, 'ref') || '');
+                if (area && (area.r2 > area.r1 || area.c2 > area.c1)) {
+                  if (FX.isDynamic(f)) arrays.push({ ...area, r: rowIndex, c: colIndex });
+                  else warnings.add('certaines formules matricielles');
+                }
+              }
             } else if (si !== null && masters[si]) f = FX.shift(masters[si].f, rowIndex - masters[si].r, colIndex - masters[si].c);
           }
           const cell = {};
@@ -152,6 +159,27 @@ const XLSX = (() => {
           } else if (value !== null) cell.v = value instanceof FX.Err ? value.code : value;
           if (style) cell.s = { ...style };
           if (Object.keys(cell).length) sheet.cells[key(rowIndex, colIndex)] = cell;
+        }
+      }
+
+      // Les cellules remplies par une formule propagée seront recalculées
+      for (const a of arrays) for (let r = a.r1; r <= Math.min(a.r2, a.r1 + 100000); r++) for (let c = a.c1; c <= Math.min(a.c2, a.c1 + 700); c++) {
+        const cell = sheet.cells[key(r, c)];
+        if ((r === a.r && c === a.c) || !cell || cell.f !== undefined) continue;
+        delete cell.v;
+        if (!cell.s) delete sheet.cells[key(r, c)];
+      }
+
+      const protection = kid(ws, 'sheetProtection');
+      if (protection && ['1', 'true'].includes(attr(protection, 'sheet'))) {
+        sheet.protected = true;
+        if (attr(protection, 'password') || attr(protection, 'hashValue')) warnings.add('le mot de passe de protection des feuilles (la protection reste, sans mot de passe)');
+      }
+      for (const rel2 of Object.values(wsRels).filter((r) => r.type === 'comments')) {
+        const doc = await OOXML.xml(zip, rel2.target);
+        for (const note of kids(kid(doc, 'commentList'), 'comment')) {
+          const ref = FX.parseRef(attr(note, 'ref') || '');
+          if (ref) sheet.comments[key(ref.r, ref.c)] = all(note, 't').map((t) => t.textContent).join('');
         }
       }
 
@@ -268,7 +296,7 @@ const XLSX = (() => {
   }
 
   // book : le classeur ; valueOf(index, r, c) : valeur calculée ; values(ref, index) : valeurs d'une plage
-  async function write(book, { valueOf, values, title = 'Classeur' }) {
+  async function write(book, { valueOf, values, spilled, title = 'Classeur' }) {
     const zip = new JSZip();
     const strings = [], stringIds = new Map();
     const sid = (s) => { if (!stringIds.has(s)) { stringIds.set(s, strings.length); strings.push(s); } return stringIds.get(s); };
@@ -294,17 +322,24 @@ const XLSX = (() => {
       if (!s) return 0;
       const nf = fmtId(s.fmt), fo = fonts.id(fontXml(s)), fi = s.fill ? fills.id(`<fill><patternFill patternType="solid">${rgb('fgColor', s.fill)}<bgColor indexed="64"/></patternFill></fill>`) : 0, bo = borders.id(borderXml(s));
       const al = (s.h ? ` horizontal="${s.h}"` : '') + (s.v ? ` vertical="${s.v}"` : '') + (s.wrap ? ' wrapText="1"' : '');
-      return xfs.id(`<xf numFmtId="${nf}" fontId="${fo}" fillId="${fi}" borderId="${bo}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"${al ? ` applyAlignment="1"><alignment${al}/></xf>` : '/>'}`);
+      const inner = (al ? `<alignment${al}/>` : '') + (s.unlocked ? '<protection locked="0"/>' : '');
+      return xfs.id(`<xf numFmtId="${nf}" fontId="${fo}" fillId="${fi}" borderId="${bo}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"${al ? ' applyAlignment="1"' : ''}${s.unlocked ? ' applyProtection="1"' : ''}${inner ? `>${inner}</xf>` : '/>'}`);
     };
     const dxfs = [];
     const exportF = (f) => {
       try {
-        return FX.tokenize(f).map((t) => (t.type === 'func' && NEWER.has(t.v.toUpperCase()) ? '_xlfn.' + t.v : t.v)).join('');
+        const vars = FX.letNames(f);
+        return FX.tokenize(f).map((t) => {
+          if (t.type === 'name' && vars.has(t.v.toUpperCase())) return '_xlpm.' + t.v;
+          const n = t.v.toUpperCase();
+          if (t.type !== 'func' || !NEWER.has(n)) return t.v;
+          return (n === 'FILTER' || n === 'SORT' ? '_xlfn._xlws.' : '_xlfn.') + t.v;
+        }).join('');
       } catch (e) { return f; }
     };
 
     const overrides = [['xl/workbook.xml', 'spreadsheetml.sheet.main'], ['xl/styles.xml', 'spreadsheetml.styles'], ['xl/sharedStrings.xml', 'spreadsheetml.sharedStrings']];
-    let drawingCount = 0, chartCount = 0, imageCount = 0;
+    let drawingCount = 0, chartCount = 0, imageCount = 0, commentCount = 0, hasArrays = false;
     book.sheets.forEach((sheet, index) => {
       const n = index + 1;
       const rowsMap = new Map();
@@ -314,17 +349,35 @@ const XLSX = (() => {
         rowsMap.get(r).push(c);
       }
       for (const r of [...Object.keys(sheet.rows), ...Object.keys(sheet.hiddenRows)]) if (!rowsMap.has(+r)) rowsMap.set(+r, []);
+      const spill = spilled ? spilled(index) : { map: new Map(), areas: new Map() };
+      for (const k of spill.map.keys()) {
+        const [r, c] = k.split(',').map(Number);
+        if (!rowsMap.has(r)) rowsMap.set(r, []);
+        if (!sheet.cells[k]) rowsMap.get(r).push(c);
+      }
       let data = '';
       for (const r of [...rowsMap.keys()].sort((a, b) => a - b)) {
         const ht = sheet.rows[r] ? ` ht="${(sheet.rows[r] * 3) / 4}" customHeight="1"` : '';
         data += `<row r="${r + 1}"${ht}${sheet.hiddenRows[r] ? ' hidden="1"' : ''}>`;
         for (const c of rowsMap.get(r).sort((a, b) => a - b)) {
-          const cell = sheet.cells[key(r, c)];
+          const cell = sheet.cells[key(r, c)] || {};
           const s = styleId(cell.s);
-          const open = `<c r="${FX.addr(r, c)}"${s ? ` s="${s}"` : ''}`;
+          const from = spill.map.get(key(r, c));
+          if (from && cell.f === undefined) {
+            const v = from.v;
+            const open2 = `<c r="${FX.addr(r, c)}"${s ? ` s="${s}"` : ''}`;
+            if (v instanceof FX.Err) data += `${open2} t="e"><v>${esc(v.code)}</v></c>`;
+            else if (typeof v === 'string') data += `${open2} t="str"><v>${esc(v)}</v></c>`;
+            else if (typeof v === 'boolean') data += `${open2} t="b"><v>${+v}</v></c>`;
+            else data += `${open2}><v>${v}</v></c>`;
+            continue;
+          }
+          let open = `<c r="${FX.addr(r, c)}"${s ? ` s="${s}"` : ''}`;
           if (cell.f !== undefined) {
             const v = valueOf(index, r, c);
-            const f = `<f>${esc(exportF(cell.f))}</f>`;
+            const area = spill.areas.get(key(r, c));
+            if (area) { hasArrays = true; open += ' cm="1"'; }
+            const f = `<f${area ? ` t="array" ref="${rangeText({ r1: r, c1: c, r2: r + area.h - 1, c2: c + area.w - 1 })}"` : ''}>${esc(exportF(cell.f))}</f>`;
             if (v instanceof FX.Err) data += `${open} t="e">${f}<v>${esc(v.code === FX.E.cycle ? FX.E.ref : v.code)}</v></c>`;
             else if (typeof v === 'string') data += `${open} t="str">${f}<v>${esc(v)}</v></c>`;
             else if (typeof v === 'boolean') data += `${open} t="b">${f}<v>${+v}</v></c>`;
@@ -343,6 +396,7 @@ const XLSX = (() => {
       let x = `${OOXML.HEAD}<worksheet ${S_NS}><sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/>`;
       if (colIds.length) x += `<cols>${colIds.map((c) => `<col min="${c + 1}" max="${c + 1}" width="${(((sheet.cols[c] || 88) - 5) / 7).toFixed(2)}" customWidth="1"${sheet.hiddenCols[c] ? ' hidden="1"' : ''}/>`).join('')}</cols>`;
       x += `<sheetData>${data}</sheetData>`;
+      if (sheet.protected) x += '<sheetProtection sheet="1" objects="1" scenarios="1"/>';
       if (sheet.filter) x += `<autoFilter ref="${esc(sheet.filter.range)}"/>`;
       if (sheet.merges.length) x += `<mergeCells count="${sheet.merges.length}">${sheet.merges.map((m) => `<mergeCell ref="${rangeText(m)}"/>`).join('')}</mergeCells>`;
       sheet.cond.forEach((rule, k) => {
@@ -360,6 +414,7 @@ const XLSX = (() => {
       if (sheet.valid.length) x += `<dataValidations count="${sheet.valid.length}">${sheet.valid.map((v) => `<dataValidation type="list" allowBlank="1" showErrorMessage="1" sqref="${esc(v.range)}"><formula1>${esc(v.source)}</formula1></dataValidation>`).join('')}</dataValidations>`;
       x += '<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>';
 
+      const sheetRels = [];
       if (sheet.objects.length) {
         const d = ++drawingCount;
         const dRels = [];
@@ -383,10 +438,20 @@ const XLSX = (() => {
         }).join('');
         zip.file(`xl/drawings/drawing${d}.xml`, `${OOXML.HEAD}<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${OOXML.XMLNS_R}">${anchors}</xdr:wsDr>`);
         zip.file(`xl/drawings/_rels/drawing${d}.xml.rels`, OOXML.relsXml(dRels));
-        zip.file(`xl/worksheets/_rels/sheet${n}.xml.rels`, OOXML.relsXml([{ id: 'rId1', type: 'drawing', target: `../drawings/drawing${d}.xml` }]));
+        sheetRels.push({ id: 'rId1', type: 'drawing', target: `../drawings/drawing${d}.xml` });
         overrides.push([`xl/drawings/drawing${d}.xml`, 'drawing']);
         x += '<drawing r:id="rId1"/>';
       }
+      const notes = Object.entries(sheet.comments || {}).map(([k, t]) => [...k.split(',').map(Number), t]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      if (notes.length) {
+        const m = ++commentCount;
+        zip.file(`xl/comments${m}.xml`, `${OOXML.HEAD}<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>Office Suite</author></authors><commentList>${notes.map(([r, c, t]) => `<comment ref="${FX.addr(r, c)}" authorId="0"><text><r><t xml:space="preserve">${esc(t)}</t></r></text></comment>`).join('')}</commentList></comments>`);
+        zip.file(`xl/drawings/vmlDrawing${m}.vml`, `<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="${m}"/></o:shapelayout><v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>${notes.map(([r, c], k) => `<v:shape id="_x0000_s${m * 1024 + k + 1}" type="#_x0000_t202" style="position:absolute;width:160pt;height:70pt;z-index:${k + 1};visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto"><v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/><v:path o:connecttype="none"/><v:textbox/><x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:AutoFill>False</x:AutoFill><x:Row>${r}</x:Row><x:Column>${c}</x:Column></x:ClientData></v:shape>`).join('')}</xml>`);
+        sheetRels.push({ id: 'rId2', type: 'vmlDrawing', target: `../drawings/vmlDrawing${m}.vml` }, { id: 'rId3', type: 'comments', target: `../comments${m}.xml` });
+        overrides.push([`xl/comments${m}.xml`, 'spreadsheetml.comments']);
+        x += '<legacyDrawing r:id="rId2"/>';
+      }
+      if (sheetRels.length) zip.file(`xl/worksheets/_rels/sheet${n}.xml.rels`, OOXML.relsXml(sheetRels));
       zip.file(`xl/worksheets/sheet${n}.xml`, x + '</worksheet>');
       overrides.push([`xl/worksheets/sheet${n}.xml`, 'spreadsheetml.worksheet']);
     });
@@ -398,7 +463,13 @@ const XLSX = (() => {
     zip.file('xl/sharedStrings.xml', `${OOXML.HEAD}<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${strings.length}" uniqueCount="${strings.length}">${strings.map((s) => `<si><t xml:space="preserve">${esc(s)}</t></si>`).join('')}</sst>`);
     zip.file('xl/_rels/workbook.xml.rels', OOXML.relsXml([
       ...book.sheets.map((_, i) => ({ id: `rId${i + 1}`, type: 'worksheet', target: `worksheets/sheet${i + 1}.xml` })),
-      { id: 'rIdStyles', type: 'styles', target: 'styles.xml' }, { id: 'rIdStrings', type: 'sharedStrings', target: 'sharedStrings.xml' }]));
+      { id: 'rIdStyles', type: 'styles', target: 'styles.xml' }, { id: 'rIdStrings', type: 'sharedStrings', target: 'sharedStrings.xml' },
+      ...(hasArrays ? [{ id: 'rIdMeta', type: 'sheetMetadata', target: 'metadata.xml' }] : [])]));
+    // Indique à Excel que ces formules sont des tableaux dynamiques
+    if (hasArrays) {
+      zip.file('xl/metadata.xml', `${OOXML.HEAD}<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>`);
+      overrides.push(['xl/metadata.xml', 'spreadsheetml.sheetMetadata']);
+    }
     overrides.push(OOXML.base(zip, 'xl/workbook.xml', title));
     zip.file('[Content_Types].xml', OOXML.contentTypes(overrides));
     return OOXML.generate(zip);

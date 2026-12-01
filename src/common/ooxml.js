@@ -75,6 +75,7 @@ const OOXML = (() => {
   const OFFICE = 'application/vnd.openxmlformats-officedocument.';
   const contentTypes = (overrides) => HEAD + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' +
+    '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>' +
     Object.entries(MIME).map(([e, m]) => `<Default Extension="${e}" ContentType="${m}"/>`).join('') +
     overrides.map(([p, t]) => `<Override PartName="/${p}" ContentType="${t.startsWith('application/') ? t : OFFICE + t + '+xml'}"/>`).join('') +
     '</Types>';
