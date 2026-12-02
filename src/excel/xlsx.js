@@ -260,7 +260,7 @@ const XLSX = (() => {
   // ============ Écriture ============
   const S_NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
 
-  function chartXml(o, values) {
+  function chartXml(o, values, externalId) {
     const C = 'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
     const rich = (t) => `<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>${esc(t)}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>`;
     const cache = (tag, ref, list, numeric) => `<c:${tag}><c:${numeric ? 'num' : 'str'}Ref><c:f>${esc(ref)}</c:f><c:${numeric ? 'num' : 'str'}Cache><c:ptCount val="${list.length}"/>${list.map((v, i) => (v === null || v === '' || (numeric && typeof v !== 'number') ? '' : `<c:pt idx="${i}"><c:v>${esc(v)}</c:v></c:pt>`)).join('')}</c:${numeric ? 'num' : 'str'}Cache></c:${numeric ? 'num' : 'str'}Ref></c:${tag}>`;
@@ -292,7 +292,7 @@ const XLSX = (() => {
     const ax = (tag, id, cross, pos, extra) => `<c:${tag}><c:axId val="${id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="${pos}"/>${extra}<c:crossAx val="${cross}"/></c:${tag}>`;
     const grid = '<c:majorGridlines/><c:numFmt formatCode="General" sourceLinked="1"/>';
     const axisXml = round ? '' : (scatter ? ax('valAx', 1001, 1002, 'b', '') : ax('catAx', 1001, 1002, o.type === 'bar' ? 'l' : 'b', '')) + ax('valAx', 1002, 1001, o.type === 'bar' ? 'b' : 'l', grid);
-    return `${OOXML.HEAD}<c:chartSpace ${C}><c:chart>${o.title ? rich(o.title) + '<c:autoTitleDeleted val="0"/>' : '<c:autoTitleDeleted val="1"/>'}<c:plotArea><c:layout/>${plot}${axisXml}</c:plotArea>${o.series.length > 1 || round ? '<c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend>' : ''}<c:plotVisOnly val="1"/></c:chart></c:chartSpace>`;
+    return `${OOXML.HEAD}<c:chartSpace ${C}><c:chart>${o.title ? rich(o.title) + '<c:autoTitleDeleted val="0"/>' : '<c:autoTitleDeleted val="1"/>'}<c:plotArea><c:layout/>${plot}${axisXml}</c:plotArea>${o.series.length > 1 || round ? '<c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend>' : ''}<c:plotVisOnly val="1"/></c:chart>${externalId ? `<c:externalData r:id="${externalId}"><c:autoUpdate val="0"/></c:externalData>` : ''}</c:chartSpace>`;
   }
 
   // book : le classeur ; valueOf(index, r, c) : valeur calculée ; values(ref, index) : valeurs d'une plage
@@ -501,5 +501,5 @@ const XLSX = (() => {
     return /[;"\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   }).join(';')).join('\r\n');
 
-  return { read, write, parseCSV, toCSV, blankSheet, rangeText, CHART_COLORS };
+  return { read, write, parseCSV, toCSV, blankSheet, rangeText, chartXml, CHART_COLORS };
 })();

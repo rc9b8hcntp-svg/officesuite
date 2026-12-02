@@ -76,6 +76,8 @@ const OOXML = (() => {
   const contentTypes = (overrides) => HEAD + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' +
     '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>' +
+    '<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>' +
+    Object.entries({ mp4: 'video/mp4', webm: 'video/webm', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4' }).map(([e, m]) => `<Default Extension="${e}" ContentType="${m}"/>`).join('') +
     Object.entries(MIME).map(([e, m]) => `<Default Extension="${e}" ContentType="${m}"/>`).join('') +
     overrides.map(([p, t]) => `<Override PartName="/${p}" ContentType="${t.startsWith('application/') ? t : OFFICE + t + '+xml'}"/>`).join('') +
     '</Types>';

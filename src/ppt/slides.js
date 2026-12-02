@@ -22,7 +22,7 @@ const SlidesApp = (() => {
   const safeFont = (f) => String(f).replace(/['";\\<>]/g, '');
 
   // ---------- Texte : modèle <-> HTML ----------
-  function parasToNodes(paras) {
+  function parasToNodes(paras, number) {
     const counters = [];
     return (paras?.length ? paras : [{ runs: [{ t: '', size: 18 }] }]).map((p) => {
       const first = p.runs[0] || {};
@@ -33,10 +33,12 @@ const SlidesApp = (() => {
       if (p.bullet && p.bullet !== 'none') { node.dataset.bullet = p.bullet; node.dataset.mark = p.bullet === 'number' ? `${counters[level]}.` : '•'; }
       if (level) node.dataset.level = level;
       for (const r of p.runs) {
-        if (!r.t) continue;
+        const shown = r.field === 'slidenum' ? String(number ?? '#') : r.t;
+        if (!shown) continue;
         const css = `font-size:${r.size || 18}px;color:#${r.color || '000000'};font-family:'${safeFont(r.font || 'Calibri')}',Carlito,sans-serif;font-weight:${r.b ? 700 : 400};font-style:${r.i ? 'italic' : 'normal'};text-decoration:${[r.u && 'underline', r.s && 'line-through'].filter(Boolean).join(' ') || 'none'};${r.base ? `vertical-align:${r.base};` : ''}`;
         const span = r.link ? h('a', { href: r.link, style: css }) : h('span', { style: css });
-        r.t.split('\n').forEach((t, i) => { if (i) span.append(h('br')); span.append(t); });
+        if (r.field) span.dataset.field = r.field;
+        shown.split('\n').forEach((t, i) => { if (i) span.append(h('br')); span.append(t); });
         node.append(span);
       }
       if (!node.textContent) {
@@ -60,6 +62,7 @@ const SlidesApp = (() => {
       if (tag === 'SUP') g.base = 'super';
       if (tag === 'SUB') g.base = 'sub';
       if (tag === 'A') g.link = el.getAttribute('href');
+      if (el.dataset?.field) g.field = el.dataset.field;
       if (tag === 'FONT') { if (el.color) g.color = OOXML.hexOf(el.color) || g.color; if (el.face) g.font = el.face; }
       if (s.fontWeight) g.b = s.fontWeight === 'bold' || +s.fontWeight >= 600;
       if (s.fontStyle) g.i = s.fontStyle === 'italic';
@@ -92,10 +95,28 @@ const SlidesApp = (() => {
   }
 
   // ---------- Dessin d'un élément ----------
-  function renderElement(e) {
+  let gradientCount = 0;
+  const cssAngle = (a) => `${((a || 0) + 90) % 360}deg`;
+  const MEDIA_BADGE = { video: '▶', audio: '♪' };
+  function chartSvg(e) {
+    const svg = ExcelApp.drawChart({ type: e.kind, title: e.title, stacked: e.stacked, series: e.series.map((s) => ({ name: s.name })) },
+      { cats: e.cats, series: e.series.map((s) => s.values), names: e.series.map((s) => s.name) }, Math.max(60, e.w), Math.max(40, e.h));
+    svg.classList.add('chart-svg');
+    return svg;
+  }
+  // mode : 'static' (éditeur, vignettes, impression) ou 'show' (diaporama : médias lisibles)
+  function renderElement(e, number, mode = 'static') {
     const flip = `${e.flipH ? ' scaleX(-1)' : ''}${e.flipV ? ' scaleY(-1)' : ''}`;
     const node = h('div.el', { style: `left:${e.x}px;top:${e.y}px;width:${e.w}px;height:${e.h}px;transform:rotate(${e.rot || 0}deg)` });
-    if (e.type === 'image') node.append(h('img', { src: e.src, alt: '', draggable: false, style: flip ? `transform:${flip}` : '' }));
+    if (e.shadow) node.style.filter = 'drop-shadow(3px 3px 4px rgba(0,0,0,.4))';
+    if (e.type === 'chart') node.append(chartSvg(e));
+    else if (e.type === 'video' || e.type === 'audio') {
+      const live = mode === 'show';
+      node.classList.add('media');
+      if (e.poster) node.append(h('img', { src: e.poster, alt: '', draggable: false }));
+      if (live) node.append(h(e.type, { src: e.src, controls: true, preload: 'metadata', playsInline: true, className: 'media-player' }));
+      else node.append(h('span.media-badge', {}, MEDIA_BADGE[e.type]));
+    } else if (e.type === 'image') node.append(h('img', { src: e.src, alt: '', draggable: false, style: flip ? `transform:${flip}` : '' }));
     else if (e.type === 'line') {
       const w = Math.max(e.w, 1), ht = Math.max(e.h, 1);
       const svg = svgEl('svg', { width: w, height: ht, style: `overflow:visible;transform:${flip || 'none'}` });
@@ -112,29 +133,41 @@ const SlidesApp = (() => {
       node.append(h('table', {}, h('colgroup', {}, e.colW.map((w) => h('col', { style: `width:${(w / total) * 100}%` }))),
         h('tbody', {}, e.rows.map((row, r) => h('tr', { style: `height:${e.h / e.rows.length}px` }, row.map((c, k) => {
           if (c.merged) return null;
-          const td = h('td', { style: c.fill ? `background:#${c.fill}` : '' }, h('div.cell-text', {}, parasToNodes(c.paras)));
+          const td = h('td', { style: c.fill ? `background:#${c.fill}` : '' }, h('div.cell-text', {}, parasToNodes(c.paras, number)));
           if (c.colSpan > 1) td.colSpan = c.colSpan;
           if (c.rowSpan > 1) td.rowSpan = c.rowSpan;
           td.dataset.row = r; td.dataset.col = k;
           return td;
         }))))));
     } else {
-      if (e.fill || e.line) {
+      if (e.fill || e.line || e.grad) {
         const svg = svgEl('svg', { class: 'shape-bg', viewBox: `0 0 ${Math.max(e.w, 1)} ${Math.max(e.h, 1)}`, preserveAspectRatio: 'none', style: flip ? `transform:${flip}` : '' });
-        const paint = { fill: e.fill ? '#' + e.fill : 'none', stroke: e.line ? '#' + e.line : 'none', 'stroke-width': e.line ? e.lineW || 1 : 0 };
+        let fillPaint = e.fill ? '#' + e.fill : 'none';
+        if (e.grad) {
+          const id = 'grad' + ++gradientCount, a = ((e.grad.angle || 0) * Math.PI) / 180;
+          const lg = svgEl('linearGradient', { id, x1: 0.5 - Math.cos(a) / 2, y1: 0.5 - Math.sin(a) / 2, x2: 0.5 + Math.cos(a) / 2, y2: 0.5 + Math.sin(a) / 2 });
+          lg.append(svgEl('stop', { offset: 0, 'stop-color': '#' + e.grad.c1 }), svgEl('stop', { offset: 1, 'stop-color': '#' + e.grad.c2 }));
+          const defs = svgEl('defs', {});
+          defs.append(lg);
+          svg.append(defs);
+          fillPaint = `url(#${id})`;
+        }
+        const paint = { fill: fillPaint, stroke: e.line ? '#' + e.line : 'none', 'stroke-width': e.line ? e.lineW || 1 : 0 };
         if (e.shape === 'ellipse') svg.append(svgEl('ellipse', { cx: e.w / 2, cy: e.h / 2, rx: e.w / 2, ry: e.h / 2, ...paint }));
         else if (PATHS[e.shape]) svg.append(svgEl('polygon', { points: PATHS[e.shape].split(' ').map((p) => { const [x, y] = p.split(',').map(Number); return `${(x * e.w) / 100},${(y * e.h) / 100}`; }).join(' '), ...paint }));
         else svg.append(svgEl('rect', { width: e.w, height: e.h, rx: e.shape === 'roundRect' ? Math.min(e.w, e.h) / 6 : 0, ...paint }));
         node.append(svg);
       }
-      node.append(h('div.el-text', { style: `justify-content:${{ middle: 'center', bottom: 'flex-end' }[e.valign] || 'flex-start'}` }, h('div.text-inner', {}, parasToNodes(e.paras))));
+      node.append(h('div.el-text', { style: `justify-content:${{ middle: 'center', bottom: 'flex-end' }[e.valign] || 'flex-start'}` }, h('div.text-inner', {}, parasToNodes(e.paras, number))));
     }
     return node;
   }
-  function renderSlide(deck, slide) {
+  function renderSlide(deck, slide, mode = 'static') {
     const node = h('div.slide', { style: `width:${deck.size.w}px;height:${deck.size.h}px;background:#${slide.bg || 'FFFFFF'}` });
+    if (slide.bgGrad) node.style.background = `linear-gradient(${cssAngle(slide.bgGrad.angle)}, #${slide.bgGrad.c1}, #${slide.bgGrad.c2})`;
     if (slide.bgImage) { node.style.backgroundImage = `url("${slide.bgImage}")`; node.style.backgroundSize = '100% 100%'; }
-    node.append(...slide.els.map(renderElement));
+    const number = deck.slides.indexOf(slide) + 1;
+    node.append(...slide.els.map((e) => renderElement(e, number, mode)));
     return node;
   }
 
@@ -398,8 +431,204 @@ const SlidesApp = (() => {
         if (how === 'top') e.y = 0; if (how === 'middle') e.y = (deck.size.h - e.h) / 2; if (how === 'bottom') e.y = deck.size.h - e.h;
       }
     })();
-    const paint = (prop, value) => needSelection(() => { for (const e of selected) { if (e.type === 'table' && prop === 'fill') e.rows.flat().forEach((c) => { c.fill = value; }); else if (e.type !== 'image') { e[prop] = value; if (e.type === 'text' && value) e.type = 'shape'; } } })();
+    const paint = (prop, value) => needSelection(() => { for (const e of selected) { if (e.type === 'table' && prop === 'fill') e.rows.flat().forEach((c) => { c.fill = value; }); else if (['text', 'shape', 'line'].includes(e.type)) { e[prop] = value; if (prop === 'fill') delete e.grad; if (e.type === 'text' && value) e.type = 'shape'; } } })();
     const rotate = (d) => needSelection(() => { for (const e of selected) e.rot = ((e.rot || 0) + d + 360) % 360; })();
+
+    // ----- Graphiques -----
+    const CHART_TYPES = [['column', 'Histogramme'], ['bar', 'Barres horizontales'], ['line', 'Courbe'], ['area', 'Aires'], ['pie', 'Secteurs'], ['doughnut', 'Anneau'], ['scatter', 'Nuage de points']];
+    const SAMPLE = 'Catégorie;Série 1;Série 2\nT1;12;8\nT2;18;11\nT3;9;14\nT4;21;17';
+    const chartText = (e) => [['Catégorie', ...e.series.map((s) => s.name)], ...e.cats.map((c, i) => [c, ...e.series.map((s) => String(s.values[i] ?? '').replace('.', ','))])].map((r) => r.join(';')).join('\n');
+    function parseChartText(text, kind) {
+      const rows = XLSX.parseCSV(text).filter((r) => r.some((x) => x.trim()));
+      if (rows.length < 2 || rows[0].length < 2) return null;
+      const width = Math.min(13, rows[0].length), data = rows.slice(1, 201);
+      return {
+        cats: data.map((r, i) => (kind === 'scatter' ? FX.parseNumber(r[0] ?? '') ?? i + 1 : (r[0] ?? '').trim())),
+        series: rows[0].slice(1, width).map((name, k) => ({ name: name.trim() || `Série ${k + 1}`, values: data.map((r) => FX.parseNumber(r[k + 1] ?? '') ?? 0) })),
+      };
+    }
+    async function chartDialog(existing) {
+      endText();
+      const v = await dialog(existing ? 'Modifier le graphique' : 'Insérer un graphique', [
+        { name: 'kind', label: 'Type', type: 'select', options: CHART_TYPES, value: existing?.kind || 'column' },
+        { name: 'title', label: 'Titre', value: existing?.title || '' },
+        { name: 'stacked', label: 'Séries empilées', type: 'checkbox', value: existing?.stacked },
+        { name: 'data', label: 'Données : une ligne par catégorie, valeurs séparées par des points-virgules', type: 'textarea', value: existing ? chartText(existing) : SAMPLE, rows: 8 }]);
+      if (!v) return;
+      const data = parseChartText(v.data, v.kind);
+      if (!data) { toast('Il faut une ligne de titres, puis au moins une ligne avec une catégorie et une valeur.'); return; }
+      const patch = { kind: v.kind, title: v.title, stacked: v.stacked, ...data };
+      if (existing) edit(() => Object.assign(existing, patch));
+      else insert({ type: 'chart', ...centered(deck.size.w * 0.7, deck.size.h * 0.7), ...patch });
+    }
+
+    // ----- Vidéo et son -----
+    const MIME_BY_EXT = { mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4' };
+    const placeholder = (label, w, ht) => {
+      const c = document.createElement('canvas');
+      c.width = w; c.height = ht;
+      const g = c.getContext('2d');
+      g.fillStyle = '#1b1f2a'; g.fillRect(0, 0, w, ht);
+      g.fillStyle = '#fff'; g.font = `${Math.round(ht * 0.4)}px sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(label, w / 2, ht / 2);
+      return c.toDataURL('image/png');
+    };
+    // Première image de la vidéo, nécessaire à l'enregistrement PowerPoint
+    const firstFrame = (src) => new Promise((resolve) => {
+      const v = document.createElement('video');
+      const fail = () => resolve(null);
+      const timer = setTimeout(fail, 5000);
+      v.muted = true; v.preload = 'auto';
+      v.onerror = () => { clearTimeout(timer); fail(); };
+      v.onloadeddata = () => { v.currentTime = Math.min(0.1, (v.duration || 1) / 2); };
+      v.onseeked = () => {
+        clearTimeout(timer);
+        try {
+          const k = Math.min(1, 640 / (v.videoWidth || 640)), c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(v.videoWidth * k)); c.height = Math.max(1, Math.round(v.videoHeight * k));
+          c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+          resolve({ poster: c.toDataURL('image/jpeg', 0.8), w: v.videoWidth, h: v.videoHeight });
+        } catch (e) { fail(); }
+      };
+      v.src = src;
+    });
+    async function addMedia(kind) {
+      const file = await UI.pickFile(kind === 'video' ? 'video/mp4,video/webm,.mp4,.m4v,.webm' : 'audio/mpeg,audio/wav,audio/ogg,audio/mp4,.mp3,.wav,.ogg,.m4a');
+      if (!file) return;
+      const mime = MIME_BY_EXT[file.name.split('.').pop().toLowerCase()];
+      if (!mime || !mime.startsWith(kind + '/')) { toast(kind === 'video' ? 'Formats acceptés : MP4 ou WebM.' : 'Formats acceptés : MP3, WAV, OGG ou M4A.'); return; }
+      if (file.size > 80 * 1024 * 1024) { toast('Fichier trop lourd (80 Mo au maximum).'); return; }
+      toast('Chargement…');
+      const src = `data:${mime};base64,${(await UI.readDataURL(file)).split(',')[1]}`;
+      if (kind === 'audio') { insert({ type: 'audio', src, mime, poster: placeholder('♪', 240, 240), ...centered(80, 80) }); return; }
+      const frame = await firstFrame(src);
+      const w0 = frame?.w || 640, h0 = frame?.h || 360, k = Math.min(1, (deck.size.w * 0.7) / w0, (deck.size.h * 0.7) / h0);
+      insert({ type: 'video', src, mime, poster: frame?.poster || placeholder('▶', 640, 360), ...centered(w0 * k, h0 * k) });
+      if (!frame) toast('Vidéo ajoutée, mais son image d’aperçu n’a pas pu être lue par ce système.');
+    }
+
+    // ----- Dégradés et ombres -----
+    async function gradientDialog(forSlide) {
+      endText();
+      if (!forSlide && !selected.length) { toast('Sélectionne d’abord une forme.'); return; }
+      const cur = forSlide ? slide().bgGrad : sel()?.grad;
+      const v = await dialog('Dégradé', [
+        { name: 'c1', label: 'Couleur de départ', type: 'color', value: '#' + (cur?.c1 || THEMES[theme].accent) },
+        { name: 'c2', label: 'Couleur d’arrivée', type: 'color', value: '#' + (cur?.c2 || '000000') },
+        { name: 'angle', label: 'Direction', type: 'select', options: [[0, 'Gauche → droite'], [90, 'Haut → bas'], [45, 'Diagonale'], [135, 'Diagonale inverse']], value: cur?.angle ?? 90 },
+        { name: 'off', label: 'Retirer le dégradé', type: 'checkbox' }]);
+      if (!v) return;
+      const grad = { c1: OOXML.hexOf(v.c1), c2: OOXML.hexOf(v.c2), angle: +v.angle };
+      edit(() => {
+        if (forSlide) { if (v.off) delete slide().bgGrad; else { slide().bgGrad = grad; delete slide().bgImage; } return; }
+        for (const e of selected) {
+          if (!['text', 'shape'].includes(e.type)) continue;
+          if (v.off) delete e.grad; else { e.grad = grad; e.fill = grad.c1; e.type = 'shape'; }
+        }
+      });
+    }
+    const toggleShadow = () => needSelection(() => { const on = !sel().shadow; for (const e of selected) { if (on) e.shadow = true; else delete e.shadow; } })();
+
+    // ----- Diagrammes (formes simples, modifiables une par une) -----
+    const PALETTE = XLSX.CHART_COLORS;
+    async function diagramDialog() {
+      endText();
+      const v = await dialog('Diagramme', [
+        { name: 'kind', label: 'Type', type: 'select', options: [['process', 'Processus (étapes avec flèches)'], ['cycle', 'Cycle'], ['hierarchy', 'Hiérarchie'], ['list', 'Liste verticale'], ['pyramid', 'Pyramide']] },
+        { name: 'items', label: 'Une ligne par élément (hiérarchie : la 1re ligne est le sommet, une ligne indentée dépend de la précédente)', type: 'textarea', value: 'Idée\nPlan\nRéalisation\nBilan', rows: 7 }],
+      { message: 'Le diagramme est inséré sous forme de formes ordinaires que tu peux déplacer ou recolorer.' });
+      if (!v) return;
+      const lines = v.items.split('\n').map((l) => ({ text: l.trim(), indent: /^\s/.test(l) })).filter((l) => l.text).slice(0, 12);
+      if (!lines.length) return;
+      const els = buildDiagram(v.kind, lines);
+      edit(() => { slide().els.push(...els); selected = els; });
+    }
+    function buildDiagram(kind, lines) {
+      const W = deck.size.w, H = deck.size.h, x0 = W * 0.08, y0 = H * 0.26, aw = W * 0.84, ah = H * 0.64, n = lines.length;
+      const color = (i) => PALETTE[i % PALETTE.length];
+      const box = (x, y, w, ht, text, i, shape = 'roundRect') => ({ type: 'shape', shape, x, y, w, h: ht, rot: 0, fill: color(i), line: null, lineW: 1, valign: 'middle', paras: [para(text, text.length > 28 ? 14 : text.length > 14 ? 16 : 20, 'FFFFFF', { align: 'center', b: true })] });
+      const link = (ax, ay, bx, by, arrow = true) => {
+        const dx = bx - ax, dy = by - ay;
+        return { type: 'line', x: Math.min(ax, bx), y: Math.min(ay, by), w: Math.abs(dx), h: Math.abs(dy), rot: dx < 0 && dy < 0 ? 180 : 0, flipH: dx < 0 && dy >= 0, flipV: dx >= 0 && dy < 0, line: '8A93A6', lineW: 2.5, arrow };
+      };
+      const out = [];
+      if (kind === 'process') {
+        const gap = Math.min(56, aw / (n * 2)), bw = (aw - gap * (n - 1)) / n, bh = Math.min(ah * 0.5, 130), y = y0 + (ah - bh) / 2;
+        lines.forEach((l, i) => {
+          out.push(box(x0 + i * (bw + gap), y, bw, bh, l.text, i));
+          if (i < n - 1) out.push({ type: 'shape', shape: 'rightArrow', x: x0 + i * (bw + gap) + bw + gap * 0.15, y: y + bh / 2 - gap * 0.35, w: gap * 0.7, h: gap * 0.7, rot: 0, fill: '8A93A6', line: null, lineW: 1, valign: 'middle', paras: [para('', 12, 'FFFFFF')] });
+        });
+      } else if (kind === 'cycle') {
+        const bw = Math.min(170, aw / 3), bh = 60, cx = W / 2, cy = y0 + ah / 2, rx = aw / 2 - bw / 2, ry = ah / 2 - bh / 2;
+        const pos = lines.map((_, i) => { const a = (-90 + (360 * i) / n) * (Math.PI / 180); return [cx + rx * Math.cos(a), cy + ry * Math.sin(a)]; });
+        if (n > 1) pos.forEach(([ax, ay], i) => {
+          const [bx, by] = pos[(i + 1) % n];
+          out.push(link(ax + (bx - ax) * 0.3, ay + (by - ay) * 0.3, ax + (bx - ax) * 0.7, ay + (by - ay) * 0.7));
+        });
+        lines.forEach((l, i) => out.push(box(pos[i][0] - bw / 2, pos[i][1] - bh / 2, bw, bh, l.text, i, 'ellipse')));
+      } else if (kind === 'hierarchy') {
+        const root = lines[0], rest = lines.slice(1), groups = [];
+        for (const l of rest) { if (l.indent && groups.length) groups[groups.length - 1].kids.push(l); else groups.push({ ...l, kids: [] }); }
+        const leaves = groups.reduce((a, g) => a + Math.max(1, g.kids.length), 0) || 1;
+        const bw = Math.min(150, aw / leaves - 12), bh = 52, rowH = Math.min(120, ah / 3);
+        const slot = aw / leaves;
+        let cursor = 0, idx = 1;
+        const top = box(W / 2 - Math.min(190, aw / 3) / 2, y0, Math.min(190, aw / 3), bh, root.text, 0);
+        const nodes = [];
+        groups.forEach((g) => {
+          const count = Math.max(1, g.kids.length), cx = x0 + (cursor + count / 2) * slot;
+          const mid = box(cx - bw / 2, y0 + rowH, bw, bh, g.text, idx++);
+          nodes.push(link(W / 2, y0 + bh, cx, y0 + rowH, false), mid);
+          g.kids.forEach((k, j) => { const kx = x0 + (cursor + j + 0.5) * slot; nodes.push(link(cx, y0 + rowH + bh, kx, y0 + rowH * 2, false), box(kx - bw / 2, y0 + rowH * 2, bw, bh, k.text, idx++)); });
+          cursor += count;
+        });
+        out.push(...nodes, top);
+      } else if (kind === 'list') {
+        const gap = 10, bh = Math.min(64, (ah - gap * (n - 1)) / n), bw = aw * 0.8;
+        lines.forEach((l, i) => out.push(box(W / 2 - bw / 2, y0 + i * (bh + gap), bw, bh, l.text, i)));
+      } else {
+        const gap = 6, bh = Math.min(70, (ah - gap * (n - 1)) / n), full = aw * 0.8;
+        lines.forEach((l, i) => { const w = full * (0.25 + (0.75 * (i + 1)) / n); out.push(box(W / 2 - w / 2, y0 + i * (bh + gap), w, bh, l.text, i, 'rect')); });
+      }
+      return out;
+    }
+
+    // ----- Numéro et pied de page -----
+    async function footerDialog() {
+      endText();
+      const v = await dialog('Numéro et pied de page', [{ name: 'number', label: 'Numéro de diapositive', type: 'checkbox', value: true }, { name: 'text', label: 'Texte du pied de page (laisser vide pour aucun)' }],
+        { message: 'Appliqué à toutes les diapositives. Un ancien pied de page ou numéro est remplacé.' });
+      if (!v) return;
+      const t = THEMES[theme], W = deck.size.w, H = deck.size.h;
+      edit(() => {
+        for (const s of deck.slides) {
+          s.els = s.els.filter((e) => e.role !== 'footer' && e.role !== 'number');
+          if (v.text.trim()) s.els.push(textBox(W * 0.25, H - 42, W * 0.5, 30, [para(v.text.trim(), 14, t.text, { align: 'center' })], { role: 'footer', valign: 'middle' }));
+          if (v.number) s.els.push(textBox(W - 110, H - 42, 80, 30, [{ align: 'right', bullet: 'none', level: 0, runs: [{ t: '', field: 'slidenum', size: 14, color: t.text, font: 'Calibri' }] }], { role: 'number', valign: 'middle' }));
+        }
+      });
+    }
+
+    // ----- Rechercher et remplacer -----
+    async function findDialog() {
+      endText();
+      const v = await dialog('Rechercher et remplacer', [{ name: 'q', label: 'Rechercher' }, { name: 'r', label: 'Remplacer par' }, { name: 'all', label: 'Tout remplacer dans la présentation', type: 'checkbox' }]);
+      if (!v || !v.q) return;
+      const q = v.q.toLowerCase();
+      const holders = (s) => s.els.flatMap((e) => (e.rows ? e.rows.flat() : e.paras ? [e] : []));
+      const has = (s) => holders(s).some((hd) => hd.paras.some((p) => p.runs.some((r) => !r.field && r.t.toLowerCase().includes(q))));
+      if (v.all) {
+        const re = new RegExp(v.q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+        let count = 0;
+        edit(() => { for (const s of deck.slides) for (const hd of holders(s)) for (const p of hd.paras) for (const r of p.runs) if (!r.field) r.t = r.t.replace(re, () => { count++; return v.r; }); });
+        toast(`${count} remplacement(s)`);
+        return;
+      }
+      let at = deck.slides.findIndex((s, i) => i > current && has(s));
+      if (at < 0) at = deck.slides.findIndex(has);
+      if (at < 0) { toast('Texte introuvable.'); return; }
+      go(at);
+      toast(`Trouvé sur la diapositive ${at + 1}`);
+    }
 
     function applyTheme(name) {
       if (!name) return;
@@ -407,7 +636,7 @@ const SlidesApp = (() => {
       edit(() => {
         theme = name;
         for (const s of deck.slides) {
-          s.bg = t.bg; delete s.bgImage;
+          s.bg = t.bg; delete s.bgImage; delete s.bgGrad;
           for (const e of s.els) {
             if (e.type === 'shape' && e.fill === old.accent) e.fill = t.accent;
             if (e.type === 'line' && e.line === old.accent) e.line = t.accent;
@@ -491,6 +720,7 @@ const SlidesApp = (() => {
       const node = ev.target.closest('.el');
       const e = node ? slide().els[+node.dataset.index] : sel();
       if (!e) return;
+      if (e.type === 'chart') { chartDialog(e); return; }
       if (e.type === 'table') {
         const cell = document.elementsFromPoint(ev.clientX, ev.clientY).find((x) => x.tagName === 'TD');
         if (cell) startText(e, { r: +cell.dataset.row, c: +cell.dataset.col });
@@ -527,11 +757,22 @@ const SlidesApp = (() => {
       const area = h('div.show-area');
       const notesPane = h('div.show-notes', { hidden: true });
       const laser = h('div.laser', { hidden: true });
-      const overlay = h('div.show', { tabIndex: 0, role: 'dialog', 'aria-label': 'Diaporama' }, area, notesPane, laser);
+      const ink = svgEl('svg', { class: 'ink' });
+      let pen = false, stroke = null;
+      const overlay = h('div.show', { tabIndex: 0, role: 'dialog', 'aria-label': 'Diaporama' }, area, ink, notesPane, laser);
+      ink.addEventListener('pointerdown', (ev) => {
+        if (!pen) return;
+        ev.preventDefault(); ink.setPointerCapture(ev.pointerId);
+        stroke = svgEl('polyline', { fill: 'none', stroke: '#e53935', 'stroke-width': 4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', points: `${ev.clientX},${ev.clientY}` });
+        ink.append(stroke);
+      });
+      ink.addEventListener('pointermove', (ev) => { if (stroke) stroke.setAttribute('points', stroke.getAttribute('points') + ` ${ev.clientX},${ev.clientY}`); });
+      ink.addEventListener('pointerup', () => { stroke = null; });
       const started = Date.now();
       const draw = (animate) => {
         const s = deck.slides[visible[pos]];
-        const node = renderSlide(deck, s);
+        const node = renderSlide(deck, s, 'show');
+        ink.replaceChildren();
         node.style.setProperty('--k', Math.min(innerWidth / deck.size.w, innerHeight / deck.size.h));
         steps = [];
         s.els.forEach((e, i) => { if (e.anim && e.anim !== 'none') steps.push({ node: node.children[i], anim: e.anim }); });
@@ -560,10 +801,11 @@ const SlidesApp = (() => {
         go(visible[pos]); stage.focus();
       };
       const onResize = () => draw(false);
-      overlay.addEventListener('click', (ev) => { const a = ev.target.closest('a'); if (a) { ev.preventDefault(); api.openLink(a.getAttribute('href')); } else next(); });
+      overlay.addEventListener('click', (ev) => { if (pen || ev.target.closest('video,audio')) return; const a = ev.target.closest('a'); if (a) { ev.preventDefault(); api.openLink(a.getAttribute('href')); } else next(); });
       overlay.addEventListener('contextmenu', (ev) => { ev.preventDefault(); prev(); });
       overlay.addEventListener('pointermove', (ev) => { laser.style.left = ev.clientX + 'px'; laser.style.top = ev.clientY + 'px'; });
       overlay.addEventListener('keydown', (ev) => {
+        if (ev.target.closest?.('video,audio') && [' ', 'Enter'].includes(ev.key)) { ev.stopPropagation(); return; }
         ev.preventDefault(); ev.stopPropagation();
         const k = ev.key;
         if (k === 'Escape') end();
@@ -575,6 +817,8 @@ const SlidesApp = (() => {
         else if (k.toLowerCase() === 'b') overlay.classList.toggle('black');
         else if (k.toLowerCase() === 'w') overlay.classList.toggle('white');
         else if (k.toLowerCase() === 'n') notesPane.hidden = !notesPane.hidden;
+        else if (k.toLowerCase() === 'p') { pen = !pen; overlay.classList.toggle('with-pen', pen); ink.style.pointerEvents = pen ? 'auto' : 'none'; }
+        else if (k.toLowerCase() === 'e') ink.replaceChildren();
         else if (k.toLowerCase() === 'l') { laser.hidden = !laser.hidden; overlay.classList.toggle('with-laser'); }
         else if (/\d/.test(k)) digits += k;
       });
@@ -601,20 +845,23 @@ const SlidesApp = (() => {
       ],
       Insertion: [['Objets', [b('Zone de texte', '', addText), b('Image', '', addImage), b('Tableau', '', addTable), { label: 'Formes', menu: Object.entries(SHAPE_NAMES).map(([id, label]) => ({ label, action: () => addShape(id) })) }, b('Ligne', '', () => addLine(false)), b('Flèche', '', () => addLine(true)),
         b('Lien', 'Lien sur tout le texte de l’objet', async () => { const v = await dialog('Lien', [{ name: 'url', label: 'Adresse', value: 'https://' }]); if (v && /^(https?:\/\/|mailto:).+/i.test(v.url)) { if (textEdit) format('createLink', v.url); else eachRun((r) => { r.link = v.url; }); } })]],
+        ['Données et médias', [b('Graphique', '', () => chartDialog()), b('Diagramme', 'Processus, cycle, hiérarchie…', diagramDialog), b('Vidéo', 'MP4 ou WebM', () => addMedia('video')), b('Son', 'MP3, WAV, OGG ou M4A', () => addMedia('audio')), b('Numéro et pied de page', '', footerDialog)]],
         ['Tableau', [b('+ ligne', '', () => tableOp('addRow')), b('− ligne', '', () => tableOp('delRow')), b('+ colonne', '', () => tableOp('addCol')), b('− colonne', '', () => tableOp('delCol'))]]],
       Objet: [
         ['Couleurs', [{ color: '#3267e3', label: 'Remplissage', title: 'Couleur de remplissage', action: (v) => paint('fill', OOXML.hexOf(v)) }, b('Sans', 'Aucun remplissage', () => paint('fill', null)), { color: '#1f2430', label: 'Contour', title: 'Couleur du contour', action: (v) => paint('line', OOXML.hexOf(v)) }, { title: 'Épaisseur', options: [['', 'Épaisseur'], 1, 2, 3, 4, 6, 10], reset: true, action: (v) => v && paint('lineW', +v) }]],
+        ['Effets', [b('Dégradé', 'Remplissage en dégradé', () => gradientDialog(false)), b('Ombre', 'Ajouter ou retirer l’ombre', toggleShadow), b('Modifier le graphique', '', () => { if (sel()?.type === 'chart') chartDialog(sel()); else toast('Sélectionne un graphique.'); })]],
         ['Disposition', [b('Premier plan', '', () => order(true)), b('Arrière-plan', '', () => order(false)),
           { label: 'Aligner', menu: [['À gauche', 'left'], ['Centrer', 'center'], ['À droite', 'right'], ['En haut', 'top'], ['Au milieu', 'middle'], ['En bas', 'bottom']].map(([label, how]) => ({ label, action: () => align(how) })) },
           b('↻ 90°', 'Pivoter', () => rotate(90)), b('Dupliquer', '', duplicate), b('Supprimer', '', remove)]],
       ],
       Conception: [['Thème', [{ title: 'Thème', width: 140, options: [['', 'Choisir un thème'], ...Object.entries(THEMES).map(([k, t]) => [k, t.label])], reset: true, action: applyTheme }]],
-        ['Fond de la diapositive', [{ color: '#ffffff', label: 'Couleur', title: 'Couleur de fond', action: (v) => edit(() => { slide().bg = OOXML.hexOf(v); delete slide().bgImage; }) }, b('Image', 'Image de fond', async () => { const img = await UI.pickImage(); if (img) edit(() => { slide().bgImage = img.src; }); })]],
+        ['Fond de la diapositive', [{ color: '#ffffff', label: 'Couleur', title: 'Couleur de fond', action: (v) => edit(() => { slide().bg = OOXML.hexOf(v); delete slide().bgImage; delete slide().bgGrad; }) }, b('Image', 'Image de fond', async () => { const img = await UI.pickImage(); if (img) edit(() => { slide().bgImage = img.src; delete slide().bgGrad; }); }), b('Dégradé', 'Fond en dégradé', () => gradientDialog(true))]],
         ['Format', [{ title: 'Format des diapositives', options: [['', 'Format'], '16:9', '4:3'], reset: true, action: slideSize }]]],
       Animation: [['Transition de la diapositive', [{ title: 'Transition', width: 150, options: [['', 'Transition'], ['none', 'Aucune'], ['fade', 'Fondu'], ['push', 'Poussée'], ['wipe', 'Balayage']], reset: true, action: (v) => v && edit(() => { slide().transition = v; }) }, b('Partout', 'Appliquer la transition à toutes les diapositives', () => edit(() => deck.slides.forEach((s) => { s.transition = slide().transition; })))]],
         ['Entrée de l’objet (au clic)', [{ title: 'Animation', width: 150, options: [['', 'Animation'], ['none', 'Aucune'], ['appear', 'Apparaître'], ['fade', 'Fondu'], ['fly', 'Venir du bas']], reset: true, action: (v) => { if (v) needSelection(() => selected.forEach((e) => { e.anim = v; }))(); } }]]],
       Diaporama: [['Présenter', [b('▶ Depuis le début', 'F5', () => present(0)), b('▶ Diapositive actuelle', 'Maj+F5', () => present(current)),
-        b('Aide', '', () => dialog('Pendant le diaporama', [], { cancel: null, ok: 'Fermer', message: 'Clic, Espace ou → : suivant. Clic droit ou ← : précédent. N : notes et chronomètre. L : pointeur laser. B : écran noir. W : écran blanc. Un numéro puis Entrée : aller à la diapositive. Échap : quitter.' }))]]],
+        b('Aide', '', () => dialog('Pendant le diaporama', [], { cancel: null, ok: 'Fermer', message: 'Clic, Espace ou → : suivant. Clic droit ou ← : précédent. N : notes et chronomètre. L : pointeur laser. P : stylo (E : effacer les traits). B : écran noir. W : écran blanc. Un numéro puis Entrée : aller à la diapositive. Échap : quitter.' }))]]],
+      Édition: [['Recherche', [b('Rechercher et remplacer', 'Ctrl+F', findDialog)]]],
       Affichage: [['Zoom', [{ title: 'Zoom', options: [['fit', 'Ajuster'], [0.5, '50 %'], [0.75, '75 %'], [1, '100 %'], [1.5, '150 %'], [2, '200 %']], action: (v) => { endText(); zoom = v === 'fit' ? 'fit' : +v; drawStage(); } }]]],
     });
 
@@ -638,8 +885,8 @@ const SlidesApp = (() => {
         UI.setPageStyle(`@page { size: ${deck.size.w}pt ${deck.size.h}pt; margin: 0; }`);
         return h('div.print-slides', {}, deck.slides.filter((s) => !s.hidden).map((s) => { const n = renderSlide(deck, s); n.style.zoom = 96 / 72; return h('div.print-slide', {}, n); }));
       },
-      key(e) { if (e.key === 'F5') { e.preventDefault(); present(e.shiftKey ? current : 0); } },
-      debug: { get deck() { return deck; }, addSlide, present, startText: (i) => startText(slide().els[i]), endText },
+      key(e) { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); findDialog(); } if (e.key === 'F5') { e.preventDefault(); present(e.shiftKey ? current : 0); } },
+      debug: { get deck() { return deck; }, buildDiagram: (kind, items) => buildDiagram(kind, items.map((t) => ({ text: t.trim(), indent: /^\s/.test(t) }))), addSlide, present, startText: (i) => startText(slide().els[i]), endText },
     };
   }
   return { mount, renderSlide, parasToNodes, nodesToParas };
