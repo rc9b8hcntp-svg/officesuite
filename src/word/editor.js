@@ -14,9 +14,9 @@ const WordApp = (() => {
     for (const el of doc.body.querySelectorAll('*')) {
       for (const a of Array.from(el.attributes)) {
         const n = a.name.toLowerCase();
-        const keep = ['style', 'colspan', 'rowspan', 'alt', 'width', 'height', 'color', 'face', 'size'].includes(n)
+        const keep = ['style', 'colspan', 'rowspan', 'alt', 'width', 'height', 'color', 'face', 'size', 'data-comment', 'data-cid', 'data-author', 'data-date', 'data-note', 'data-field'].includes(n)
           || (n === 'href' && /^(https?:|mailto:|#)/i.test(a.value)) || (n === 'src' && /^data:image\//i.test(a.value))
-          || (n === 'class' && /^(title|subtitle|tab|pagebreak|toc)$/.test(a.value));
+          || (n === 'class' && a.value.split(/\s+/).every((c) => ['title', 'subtitle', 'tab', 'pagebreak', 'toc', 'comment', 'fnref', 'field', 'chg', 'mergefield'].includes(c)));
         if (!keep) el.removeAttribute(a.name);
       }
       if (el.getAttribute('style') && /url\s*\(|position\s*:|expression/i.test(el.getAttribute('style'))) el.removeAttribute('style');
@@ -25,9 +25,11 @@ const WordApp = (() => {
   }
 
   function mount(container, api) {
-    let meta = { page: { ...DOCX.DEFAULT_PAGE }, header: '', footer: '', pageNumbers: false, base: { font: 'Calibri', size: 11, line: 1.15, after: 8 } };
+    let meta = { page: { ...DOCX.DEFAULT_PAGE }, header: '', footer: '', pageNumbers: false, columns: 1, author: 'Moi', base: { font: 'Calibri', size: 11, line: 1.15, after: 8 } };
     let zoom = 1;
     let savedRange = null;
+    let tracking = false;
+    let merge = { headers: [], rows: [], record: -1 };
 
     const body = h('div.doc-body', { contentEditable: 'true', spellcheck: true, lang: 'fr', 'aria-label': 'Contenu du document' });
     const headerEl = h('div.doc-hf.top');
@@ -75,6 +77,7 @@ const WordApp = (() => {
     const undo = () => travel(past, future);
     const redo = () => travel(future, past);
     body.addEventListener('beforeinput', (e) => {
+      if (tracking && trackInput(e)) return;
       if (e.inputType === 'historyUndo') { e.preventDefault(); undo(); }
       else if (e.inputType === 'historyRedo') { e.preventDefault(); redo(); }
       else remember(/^(insertText|delete)/.test(e.inputType) ? 'typing' : '');
@@ -218,6 +221,268 @@ const WordApp = (() => {
       else cmd('createLink', v.url);
     }
 
+    // ---------- Commentaires, notes, suivi des modifications ----------
+    const stampNow = () => new Date().toISOString().slice(0, 19) + 'Z';
+    const blockOf = (n) => (n.nodeType === 3 ? n.parentElement : n).closest('p,h1,h2,h3,h4,h5,h6,li,td,th,blockquote,div');
+    const decorate = () => {
+      for (const el of body.querySelectorAll('.fnref,.mergefield')) el.contentEditable = 'false';
+      for (const el of body.querySelectorAll('.comment')) el.title = `${el.dataset.author || ''} : ${el.dataset.comment || ''}`;
+    };
+    async function addComment() {
+      restore();
+      const sel = getSelection();
+      if (!sel.rangeCount || !body.contains(sel.anchorNode)) { toast('Place le curseur ou sélectionne du texte dans le document.'); return; }
+      const range = sel.getRangeAt(0).cloneRange();
+      if (!range.collapsed && blockOf(range.startContainer) !== blockOf(range.endContainer)) { toast('Sélectionne du texte dans un seul paragraphe.'); return; }
+      const v = await dialog('Nouveau commentaire', [{ name: 'text', label: 'Commentaire', type: 'textarea' }]);
+      if (!v || !v.text.trim()) return;
+      savedRange = range;
+      restore();
+      remember();
+      const span = h('span.comment', { 'data-cid': 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), 'data-comment': v.text.trim(), 'data-author': meta.author, 'data-date': stampNow() });
+      if (range.collapsed) span.textContent = '\u200b'; else span.append(range.extractContents());
+      range.insertNode(span);
+      decorate();
+      changed();
+    }
+    async function editComment(cid) {
+      const els = Array.from(body.querySelectorAll('.comment')).filter((x) => x.dataset.cid === cid);
+      if (!els.length) return;
+      const v = await dialog('Commentaire', [{ name: 'text', label: 'Texte (vide pour supprimer)', type: 'textarea', value: els[0].dataset.comment }]);
+      if (!v) return;
+      remember();
+      for (const el of els) { if (v.text.trim()) el.dataset.comment = v.text.trim(); else el.replaceWith(...el.childNodes); }
+      decorate();
+      changed();
+    }
+    async function addFootnote() {
+      restore();
+      const sel = getSelection();
+      if (!sel.rangeCount || !body.contains(sel.anchorNode)) { toast('Place le curseur à l’endroit de l’appel de note.'); return; }
+      const range = sel.getRangeAt(0).cloneRange();
+      const v = await dialog('Note de bas de page', [{ name: 'text', label: 'Texte de la note', type: 'textarea' }]);
+      if (!v || !v.text.trim()) return;
+      savedRange = range;
+      restore();
+      remember();
+      range.collapse(false);
+      const sup = h('sup.fnref', { 'data-note': v.text.trim(), contenteditable: 'false' });
+      range.insertNode(sup);
+      range.setStartAfter(sup);
+      range.collapse(true);
+      savedRange = range;
+      restore();
+      changed();
+    }
+    async function editFootnote(el) {
+      const v = await dialog('Note de bas de page', [{ name: 'text', label: 'Texte (vide pour supprimer la note)', type: 'textarea', value: el.dataset.note }]);
+      if (!v) return;
+      remember();
+      if (v.text.trim()) el.dataset.note = v.text.trim(); else el.remove();
+      changed();
+    }
+
+    const mark = (kind) => h(kind + '.chg', { 'data-author': meta.author, 'data-date': stampNow() });
+    const sameKind = (a, b) => a && b && a.nodeType === 1 && b.nodeType === 1 && a.nodeName === b.nodeName && a.classList.contains('chg') && b.classList.contains('chg') && a.dataset.author === b.dataset.author;
+    function join(el) {
+      if (sameKind(el.previousSibling, el)) { const p = el.previousSibling; p.append(...el.childNodes); el.remove(); el = p; }
+      if (sameKind(el, el.nextSibling)) { const n = el.nextSibling; el.append(...n.childNodes); n.remove(); }
+      return el;
+    }
+    function pieces(range) {
+      const top = range.commonAncestorContainer.nodeType === 3 ? range.commonAncestorContainer.parentNode : range.commonAncestorContainer;
+      const out = [], walker = document.createTreeWalker(top, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const n = walker.currentNode;
+        if (!range.intersectsNode(n)) continue;
+        const s = n === range.startContainer ? range.startOffset : 0, z = n === range.endContainer ? range.endOffset : n.nodeValue.length;
+        if (z > s && !n.parentElement.closest('.fnref,.mergefield')) out.push({ n, s, z });
+      }
+      return out;
+    }
+    // Le texte supprimé reste visible, barré ; celui qu'on vient d'ajouter soi-même disparaît vraiment
+    function markDeleted(range) {
+      let first = null, last = null;
+      for (const { n, s, z } of pieces(range)) {
+        if (n.parentElement.closest('del.chg')) continue;
+        let target = n;
+        if (z < n.nodeValue.length) n.splitText(z);
+        if (s > 0) target = n.splitText(s);
+        const own = target.parentElement.closest('ins.chg');
+        if (own && own.dataset.author === meta.author) { target.remove(); continue; }
+        const d = mark('del');
+        target.replaceWith(d);
+        d.append(target);
+        const joined = join(d);
+        first = first || joined; last = joined;
+      }
+      body.querySelectorAll('ins.chg:empty,del.chg:empty').forEach((x) => x.remove());
+      return { first, last };
+    }
+    const putCaret = (range) => { const s = getSelection(); s.removeAllRanges(); s.addRange(range); };
+    function trackedType(text) {
+      const sel = getSelection();
+      let range = sel.getRangeAt(0).cloneRange();
+      remember();
+      if (!range.collapsed) {
+        const { last } = markDeleted(range);
+        if (last) range.setStartAfter(last);
+        range.collapse(true);
+      }
+      const here = (range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer);
+      const own = here.closest('ins.chg');
+      if (own && own.dataset.author === meta.author) { putCaret(range); document.execCommand('insertText', false, text); return; }
+      const del = here.closest('del.chg');
+      if (del) { range.setStartAfter(del); range.collapse(true); }
+      const ins = mark('ins');
+      ins.textContent = text;
+      range.insertNode(ins);
+      const r = document.createRange();
+      r.setStart(ins.firstChild, text.length);
+      r.collapse(true);
+      putCaret(r);
+      changed();
+    }
+    // Renvoie true quand la frappe a été prise en charge
+    function trackInput(e) {
+      const t = e.inputType, sel = getSelection();
+      if (!sel.rangeCount || !body.contains(sel.anchorNode)) return false;
+      if (t === 'insertText' && e.data) { e.preventDefault(); trackedType(e.data); return true; }
+      if (!/^delete(Content|Word)(Backward|Forward)$/.test(t) && t !== 'deleteByCut') return false;
+      const backward = /Backward$/.test(t);
+      let range = sel.getRangeAt(0);
+      if (range.collapsed) {
+        const [an, ao] = [sel.anchorNode, sel.anchorOffset];
+        sel.modify('extend', backward ? 'backward' : 'forward', /Word/.test(t) ? 'word' : 'character');
+        range = sel.getRangeAt(0);
+        if (!pieces(range).length) { sel.collapse(an, ao); return false; }
+      }
+      e.preventDefault();
+      remember();
+      const r = range.cloneRange();
+      const { first, last } = markDeleted(r);
+      const at = document.createRange();
+      if (backward && first) at.setStartBefore(first);
+      else if (!backward && last) at.setStartAfter(last);
+      else { at.setStart(r.startContainer, r.startOffset); }
+      at.collapse(true);
+      putCaret(at);
+      changed();
+      return true;
+    }
+    function toggleTracking() {
+      tracking = !tracking;
+      trackBadge.hidden = !tracking;
+      toast(tracking ? 'Suivi des modifications activé : ce que tu tapes ou supprimes est marqué.' : 'Suivi des modifications désactivé.');
+      restore();
+    }
+    const changes = () => Array.from(body.querySelectorAll('ins.chg,del.chg'));
+    function resolve(el, accept) {
+      remember();
+      if ((el.tagName === 'INS') === accept) el.replaceWith(...el.childNodes); else el.remove();
+      body.normalize();
+      changed();
+    }
+    function resolveAll(accept) {
+      const list = changes();
+      if (!list.length) { toast('Aucune modification à traiter.'); return; }
+      remember();
+      for (const el of list) if ((el.tagName === 'INS') === accept) el.replaceWith(...el.childNodes); else el.remove();
+      body.normalize();
+      changed();
+      toast(`${list.length} modification(s) ${accept ? 'acceptée(s)' : 'refusée(s)'}`);
+    }
+    let lastChange = -1;
+    function nextChange() {
+      const list = changes();
+      if (!list.length) { toast('Aucune modification dans le document.'); return; }
+      lastChange = (lastChange + 1) % list.length;
+      list[lastChange].scrollIntoView({ block: 'center' });
+    }
+
+    // Volet de révision : commentaires, modifications et notes
+    const review = h('aside.review', { 'aria-label': 'Révision', hidden: true });
+    const trackBadge = h('span.track-badge', { hidden: true }, 'Suivi des modifications activé');
+    function refreshReview() {
+      if (review.hidden) return;
+      const go = (el) => () => el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      const btn = (label, fn) => h('button.btn', { type: 'button', onclick: fn }, label);
+      const seen = new Set(), notes = Array.from(body.querySelectorAll('.comment')).filter((x) => !seen.has(x.dataset.cid) && seen.add(x.dataset.cid));
+      review.replaceChildren(h('h3', {}, 'Révision'),
+        h('h4', {}, `Commentaires (${notes.length})`),
+        ...notes.map((el) => h('div.item', {}, h('b', {}, el.dataset.author || 'Auteur'), h('p', {}, el.dataset.comment), h('div.row', {}, btn('Aller', go(el)), btn('Modifier', () => editComment(el.dataset.cid))))),
+        h('h4', {}, `Modifications (${changes().length})`),
+        ...changes().map((el) => h('div.item.' + el.tagName.toLowerCase(), {}, h('b', {}, `${el.tagName === 'INS' ? 'Ajout' : 'Suppression'} · ${el.dataset.author || ''}`), h('p', {}, el.textContent.slice(0, 120)),
+          h('div.row', {}, btn('Aller', go(el)), btn('Accepter', () => resolve(el, true)), btn('Refuser', () => resolve(el, false))))),
+        h('h4', {}, 'Notes de bas de page'),
+        ...Array.from(body.querySelectorAll('.fnref')).map((el, i) => h('div.item', {}, h('p', {}, `${i + 1}. ${el.dataset.note}`), h('div.row', {}, btn('Aller', go(el)), btn('Modifier', () => editFootnote(el))))));
+    }
+
+    // ---------- Publipostage ----------
+    async function loadMergeData() {
+      const file = await UI.pickFile('.csv,.txt');
+      if (!file) return;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let text;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (e) { text = new TextDecoder('windows-1252').decode(bytes); }
+      const rows = XLSX.parseCSV(text).filter((r) => r.some((x) => x.trim()));
+      if (rows.length < 2) { toast('Le fichier doit avoir une ligne de titres puis au moins une ligne de données.'); return; }
+      merge = { headers: rows[0].map((x) => x.trim()), rows: rows.slice(1, 2001), record: -1 };
+      showRecord(-1);
+      toast(`${merge.rows.length} enregistrement(s), colonnes : ${merge.headers.join(', ')}`);
+    }
+    async function insertField() {
+      const choices = merge.headers.length ? { type: 'select', options: merge.headers, label: 'Champ de la source de données' } : { label: 'Nom du champ (charge un fichier de données pour choisir dans une liste)' };
+      const saved = savedRange;
+      const v = await dialog('Insérer un champ', [{ name: 'name', ...choices }]);
+      if (!v || !v.name.trim()) return;
+      savedRange = saved;
+      restore();
+      remember();
+      const name = v.name.trim().replace(/[«»"]/g, '');
+      const span = h('span.mergefield', { 'data-field': name, contenteditable: 'false' }, `«${name}»`);
+      const sel = getSelection(), range = sel.getRangeAt(0).cloneRange();
+      range.collapse(false);
+      range.insertNode(span);
+      range.setStartAfter(span);
+      range.collapse(true);
+      savedRange = range;
+      restore();
+      showRecord(merge.record);
+      changed();
+    }
+    function showRecord(i) {
+      merge.record = merge.rows.length ? Math.max(-1, Math.min(i, merge.rows.length - 1)) : -1;
+      for (const el of body.querySelectorAll('.mergefield')) {
+        const col = merge.headers.indexOf(el.dataset.field);
+        el.textContent = merge.record >= 0 && col >= 0 ? merge.rows[merge.record][col] ?? '' : `«${el.dataset.field}»`;
+      }
+    }
+    function previewMerge(step) {
+      if (!merge.rows.length) { toast('Charge d’abord un fichier de données (CSV).'); return; }
+      showRecord(step === 0 ? (merge.record < 0 ? 0 : -1) : merge.record + step);
+      toast(merge.record < 0 ? 'Champs affichés' : `Enregistrement ${merge.record + 1} sur ${merge.rows.length}`);
+    }
+    function runMerge() {
+      if (!merge.rows.length) { toast('Charge d’abord un fichier de données (CSV).'); return; }
+      const names = [...new Set(Array.from(body.querySelectorAll('.mergefield'), (x) => x.dataset.field))];
+      if (!names.length) { toast('Insère au moins un champ dans le document.'); return; }
+      const unknown = names.filter((n) => !merge.headers.includes(n));
+      showRecord(-1);
+      remember();
+      const out = document.createElement('div');
+      merge.rows.forEach((row, k) => {
+        const copy = body.cloneNode(true);
+        for (const el of copy.querySelectorAll('.mergefield')) el.replaceWith(document.createTextNode(row[merge.headers.indexOf(el.dataset.field)] ?? ''));
+        if (k) out.insertAdjacentHTML('beforeend', DOCX.PAGEBREAK);
+        out.append(...copy.childNodes);
+      });
+      body.innerHTML = out.innerHTML;
+      decorate();
+      changed();
+      toast(`${merge.rows.length} document(s) créé(s) dans ce fichier, séparés par des sauts de page.${unknown.length ? ` Champs sans colonne : ${unknown.join(', ')}.` : ''}`);
+    }
+
     const headings = () => Array.from(body.querySelectorAll('h1,h2,h3'));
     function ensureIds() {
       const seen = new Set();
@@ -306,6 +571,8 @@ const WordApp = (() => {
       body.style.fontSize = meta.base.size + 'pt';
       body.style.lineHeight = meta.base.line;
       body.style.setProperty('--para-after', meta.base.after + 'pt');
+      body.style.columnCount = meta.columns > 1 ? meta.columns : '';
+      body.style.columnGap = meta.columns > 1 ? '12mm' : '';
       headerEl.textContent = meta.header;
       footerEl.textContent = [meta.footer, meta.pageNumbers ? 'n° de page' : ''].filter(Boolean).join('  ');
       const css = (s) => `"${s.replace(/["\\\n<]/g, ' ')}"`;
@@ -352,14 +619,15 @@ const WordApp = (() => {
     function changed() {
       api.changed();
       clearTimeout(statusTimer);
-      statusTimer = setTimeout(() => { updateStatus(); refreshOutline(); }, 200);
+      statusTimer = setTimeout(() => { updateStatus(); refreshOutline(); refreshReview(); }, 200);
     }
     body.addEventListener('input', changed);
 
     body.addEventListener('paste', (e) => {
       const html = e.clipboardData.getData('text/html');
       const image = Array.from(e.clipboardData.files).find((f) => f.type.startsWith('image/'));
-      if (html) { e.preventDefault(); insertHTML(sanitize(html)); }
+      if (tracking && (html || e.clipboardData.getData('text/plain'))) { e.preventDefault(); trackedType(e.clipboardData.getData('text/plain').replace(/\r?\n/g, ' ')); }
+      else if (html) { e.preventDefault(); insertHTML(sanitize(html)); decorate(); }
       else if (image) { e.preventDefault(); UI.readDataURL(image).then((src) => insertHTML(`<img src="${src}" style="max-width:100%">`)); }
     });
     body.addEventListener('keydown', (e) => {
@@ -380,13 +648,16 @@ const WordApp = (() => {
         if (k === 'enter') { e.preventDefault(); insertBlocks(DOCX.PAGEBREAK + '<p><br></p>'); }
         if (k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
         if (k === 'y') { e.preventDefault(); redo(); }
-        const align = { l: 'justifyLeft', e: 'justifyCenter', r: 'justifyRight', j: 'justifyFull' }[k];
+        if (k === 'e' && e.shiftKey) { e.preventDefault(); toggleTracking(); }
+        const align = e.shiftKey ? null : { l: 'justifyLeft', e: 'justifyCenter', r: 'justifyRight', j: 'justifyFull' }[k];
         if (align) { e.preventDefault(); cmd(align); }
         if (k === 'k') { e.preventDefault(); insertLink(); }
       }
     });
     // Ctrl+clic ouvre un lien ; un clic sur une image permet de la redimensionner
     body.addEventListener('click', (e) => {
+      const note = e.target.closest('.fnref');
+      if (note) { editFootnote(note); return; }
       const a = e.target.closest('a');
       if (a && (e.ctrlKey || e.metaKey)) {
         const href = a.getAttribute('href');
@@ -441,19 +712,31 @@ const WordApp = (() => {
         ['Colonnes', [b('+ à gauche', '', () => tableOp('colBefore')), b('+ à droite', '', () => tableOp('colAfter')), b('Supprimer', 'Supprimer la colonne', () => tableOp('delCol'))]],
         ['Cellules', [b('Fusionner à droite', '', () => tableOp('merge')), { color: '#dbe7ff', label: 'Remplissage', title: 'Couleur de la cellule', action: (v) => { const cell = currentCell(); if (cell) { remember(); cell.style.backgroundColor = v; changed(); } } }, b('Supprimer le tableau', '', () => tableOp('delTable'))]],
       ],
-      'Mise en page': [['Page', [b('Format et marges', '', pageSetup), b('En-tête et pied de page', '', headerFooter)]]],
+      'Mise en page': [['Page', [b('Format et marges', '', pageSetup), b('En-tête et pied de page', '', headerFooter),
+        { title: 'Colonnes', options: [['', 'Colonnes'], [1, 'Une colonne'], [2, 'Deux colonnes'], [3, 'Trois colonnes']], reset: true, action: (v) => { if (!v) return; remember(); meta.columns = +v; applyPage(); api.changed(); } }]]],
+      Révision: [
+        ['Commentaires', [b('Nouveau commentaire', 'Commenter la sélection', addComment), b('Volet de révision', 'Commentaires, modifications et notes', () => { review.hidden = !review.hidden; refreshReview(); })]],
+        ['Notes', [b('Note de bas de page', '', addFootnote)]],
+        ['Suivi', [b('Suivi des modifications', 'Activer ou couper (Ctrl+Maj+E)', toggleTracking), b('Suivante', 'Aller à la modification suivante', nextChange), b('Accepter tout', '', () => resolveAll(true)), b('Refuser tout', '', () => resolveAll(false))]],
+      ],
+      Publipostage: [
+        ['Données', [b('Charger les données', 'Fichier CSV : première ligne = titres des colonnes', loadMergeData), b('Insérer un champ', '', insertField)]],
+        ['Résultat', [b('Aperçu', 'Afficher les valeurs ou les champs', () => previewMerge(0)), b('◀', 'Enregistrement précédent', () => previewMerge(-1)), b('▶', 'Enregistrement suivant', () => previewMerge(1)), b('Fusionner', 'Crée un document par enregistrement, séparés par des sauts de page', runMerge)]],
+      ],
       Affichage: [['Affichage', [
         b('Plan', 'Afficher le plan du document', () => { outline.hidden = !outline.hidden; refreshOutline(); }),
         b('Statistiques', '', () => { const n = counts(); dialog('Statistiques', [], { cancel: null, ok: 'Fermer', message: `${n.words} mots, ${n.chars} caractères (${n.noSpace} sans les espaces), ${n.paragraphs} paragraphes.` }); }),
         b('Correcteur', 'Activer ou couper le correcteur orthographique', () => { body.spellcheck = !body.spellcheck; body.blur(); body.focus(); toast(`Correcteur ${body.spellcheck ? 'activé' : 'désactivé'}`); })]]],
     });
 
-    container.append(bar, findBar, h('div.work', {}, outline, stage), status);
+    container.append(bar, findBar, h('div.work', {}, outline, stage, review), status);
     document.execCommand('defaultParagraphSeparator', false, 'p');
 
     function load(model) {
-      meta = { page: model.page, header: model.header, footer: model.footer, pageNumbers: model.pageNumbers, base: model.base };
+      meta = { page: model.page, header: model.header, footer: model.footer, pageNumbers: model.pageNumbers, columns: model.columns || 1, author: meta.author, base: model.base };
       body.innerHTML = model.html;
+      merge = { headers: [], rows: [], record: -1 };
+      decorate();
       savedRange = null;
       past = []; future = [];
       normalize();
@@ -461,9 +744,14 @@ const WordApp = (() => {
       refreshOutline();
     }
     load({ ...meta, html: '<p><br></p>' });
+    status.querySelector('.count').after(trackBadge);
     body.focus();
 
-    const printContent = () => h('div.print-doc', { style: body.getAttribute('style') }, ...Array.from(body.cloneNode(true).childNodes));
+    const printContent = () => {
+      const notes = Array.from(body.querySelectorAll('.fnref'), (x) => x.dataset.note);
+      return h('div.print-doc', { style: body.getAttribute('style') }, ...Array.from(body.cloneNode(true).childNodes),
+        notes.length ? h('div.print-notes', {}, h('hr'), ...notes.map((t, i) => h('p', {}, `${i + 1}. ${t}`))) : null);
+    };
 
     return {
       formats: ['docx', 'txt', 'html'],

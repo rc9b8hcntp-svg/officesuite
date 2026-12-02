@@ -120,12 +120,31 @@ const DOCX = (() => {
     const nums = {};
     for (const n of kids(numberingXml, 'num')) nums[attr(n, 'numId')] = abstract[attr(kid(n, 'abstractNumId'), 'val')] || {};
 
-    const footnotes = {};
-    const notesXml = partOf('footnotes') ? await OOXML.xml(zip, partOf('footnotes')) : null;
-    for (const n of kids(notesXml, 'footnote')) if (!attr(n, 'type')) footnotes[attr(n, 'id')] = all(n, 't').map((t) => t.textContent).join('');
-    const usedNotes = [];
+    const noteText = (el) => kids(el, 'p').map((p) => all(p, 't').map((t) => t.textContent).join('')).join('\n').trim();
+    const readNotes = async (type, tag) => {
+      const out = {}, part = partOf(type) ? await OOXML.xml(zip, partOf(type)) : null;
+      for (const n of kids(part, tag)) if (!attr(n, 'type')) out[attr(n, 'id')] = noteText(n);
+      return out;
+    };
+    const footnotes = await readNotes('footnotes', 'footnote');
+    const endnotes = await readNotes('endnotes', 'endnote');
 
-    if (partOf('comments')) warnings.add('les commentaires');
+    const comments = {};
+    const commentsXml = partOf('comments') ? await OOXML.xml(zip, partOf('comments')) : null;
+    for (const c of kids(commentsXml, 'comment')) comments[attr(c, 'id')] = { text: noteText(c), author: attr(c, 'author') || '', date: attr(c, 'date') || '' };
+    if (Object.keys(zip.files).some((p) => /commentsExtended/.test(p))) warnings.add('les réponses et l’état « résolu » des commentaires (chaque réponse devient un commentaire)');
+    const openComments = [], seenComments = new Set();
+    // Entoure un morceau de texte des commentaires en cours
+    const commented = (html, ids) => ids.reduceRight((inner, id) => {
+      const c = comments[id];
+      if (!c) return inner;
+      seenComments.add(id);
+      return `<span class="comment" data-cid="${esc(id)}" data-comment="${esc(c.text)}" data-author="${esc(c.author)}" data-date="${esc(c.date)}">${inner}</span>`;
+    }, html);
+    // Champs complexes (publipostage) : instruction puis résultat affiché
+    let field = null;
+    const mergeName = (instr) => { const m = /^\s*MERGEFIELD\s+(?:"([^"]+)"|(\S+))/i.exec(instr || ''); return m ? m[1] || m[2] : null; };
+    const fieldSpan = (name) => `<span class="mergefield" contenteditable="false" data-field="${esc(name)}">«${esc(name)}»</span>`;
 
     function css(f, ref) {
       const out = [];
@@ -166,6 +185,8 @@ const DOCX = (() => {
       for (const c of el.children) {
         const tag = c.localName;
         if (tag === 'r') await run(c, ref, partRels, chunks);
+        else if (tag === 'commentRangeStart') openComments.push(attr(c, 'id'));
+        else if (tag === 'commentRangeEnd') { const i = openComments.lastIndexOf(attr(c, 'id')); if (i >= 0) openComments.splice(i, 1); }
         else if (tag === 'hyperlink') {
           const rel = partRels[rattr(c, 'id')];
           const anchor = attr(c, 'anchor');
@@ -174,8 +195,14 @@ const DOCX = (() => {
           await inline(c, ref, partRels, inner);
           const safe = /^(https?:|mailto:|#)/i.test(href);
           chunks[chunks.length - 1] += safe ? `<a href="${esc(href)}">${inner.join('')}</a>` : inner.join('');
-        } else if (tag === 'del' || tag === 'moveFrom') warnings.add('le suivi des modifications (accepté automatiquement)');
-        else if (['ins', 'moveTo', 'smartTag', 'fldSimple', 'sdt', 'sdtContent', 'customXml'].includes(tag)) await inline(c, ref, partRels, chunks);
+        } else if (['ins', 'del', 'moveTo', 'moveFrom'].includes(tag)) {
+          const kind = tag === 'ins' || tag === 'moveTo' ? 'ins' : 'del';
+          const inner = [''];
+          await inline(c, ref, partRels, inner);
+          const open = `<${kind} class="chg" data-author="${esc(attr(c, 'author') || '')}" data-date="${esc(attr(c, 'date') || '')}">`;
+          inner.forEach((part, i) => { if (i) chunks.push(''); if (part) chunks[chunks.length - 1] += `${open}${part}</${kind}>`; });
+        } else if (tag === 'fldSimple' && mergeName(attr(c, 'instr'))) chunks[chunks.length - 1] += fieldSpan(mergeName(attr(c, 'instr')));
+        else if (['smartTag', 'fldSimple', 'sdt', 'sdtContent', 'customXml'].includes(tag)) await inline(c, ref, partRels, chunks);
         else if (tag === 'oMath' || tag === 'oMathPara') {
           warnings.add('les équations (gardées en texte simple)');
           chunks[chunks.length - 1] += `<span>${esc(all(c, 't').map((t) => t.textContent).join(''))}</span>`;
@@ -194,20 +221,44 @@ const DOCX = (() => {
         let out = html;
         if (f.vert === 'superscript') out = `<sup>${out}</sup>`;
         if (f.vert === 'subscript') out = `<sub>${out}</sub>`;
-        chunks[chunks.length - 1] += s ? `<span style="${s}">${out}</span>` : out;
+        chunks[chunks.length - 1] += commented(s ? `<span style="${s}">${out}</span>` : out, openComments);
         html = '';
       };
       const handle = async (c) => {
+        if (c.localName === 'fldChar') {
+          const type = attr(c, 'fldCharType');
+          if (type === 'begin' && !field) field = { instr: '', depth: 0, name: null };
+          else if (type === 'begin') field.depth++;
+          else if (field && type === 'separate' && !field.depth) field.name = mergeName(field.instr);
+          else if (field && type === 'end') {
+            if (field.depth) field.depth--;
+            else { if (field.name) { flush(); chunks[chunks.length - 1] += fieldSpan(field.name); } field = null; }
+          }
+          return;
+        }
+        if (c.localName === 'instrText') { if (field && !field.depth) field.instr += c.textContent; return; }
+        // Le résultat affiché d'un champ de publipostage est remplacé par le champ lui-même
+        if (field?.name && (c.localName === 't' || c.localName === 'delText')) return;
         switch (c.localName) {
-          case 't': html += esc(c.textContent).replace(/ {2}/g, '  '); break;
+          case 't': case 'delText': html += esc(c.textContent).replace(/ {2}/g, '  '); break;
           case 'tab': html += '<span class="tab">\t</span>'; break;
           case 'br': if (attr(c, 'type') === 'page') { flush(); chunks.push(''); } else html += '<br>'; break;
           case 'cr': html += '<br>'; break;
           case 'noBreakHyphen': html += '‑'; break;
           case 'sym': html += String.fromCharCode(parseInt(attr(c, 'char'), 16) || 63); break;
-          case 'footnoteReference': {
-            const note = footnotes[attr(c, 'id')];
-            if (note !== undefined) { usedNotes.push(note); html += `<sup>[${usedNotes.length}]</sup>`; }
+          case 'footnoteReference': case 'endnoteReference': {
+            const end = c.localName === 'endnoteReference';
+            const note = (end ? endnotes : footnotes)[attr(c, 'id')];
+            if (note === undefined) break;
+            if (end) warnings.add('les notes de fin (converties en notes de bas de page)');
+            flush();
+            chunks[chunks.length - 1] += commented(`<sup class="fnref" contenteditable="false" data-note="${esc(note)}"></sup>`, openComments);
+            break;
+          }
+          case 'commentReference': {
+            // Commentaire posé sans zone de texte : on garde un repère
+            const id = attr(c, 'id');
+            if (!seenComments.has(id) && comments[id]) { flush(); chunks[chunks.length - 1] += commented('\u200b', [id]); }
             break;
           }
           case 'drawing': case 'pict': case 'object': {
@@ -302,12 +353,14 @@ const DOCX = (() => {
       const elements = [];
       const collect = (el) => {
         for (const c of el.children) {
-          if (c.localName === 'p' || c.localName === 'tbl') elements.push(c);
+          if (['p', 'tbl', 'commentRangeStart', 'commentRangeEnd'].includes(c.localName)) elements.push(c);
           else if (['sdt', 'sdtContent', 'customXml', 'ins'].includes(c.localName)) collect(c);
         }
       };
       collect(container);
       for (const el of elements) {
+        if (el.localName === 'commentRangeStart') { openComments.push(attr(el, 'id')); continue; }
+        if (el.localName === 'commentRangeEnd') { const i = openComments.lastIndexOf(attr(el, 'id')); if (i >= 0) openComments.splice(i, 1); continue; }
         if (el.localName === 'tbl') { closeTo(0); out += await table(el, partRels); continue; }
         const p = await paragraph(el, partRels);
         if (p.breakBefore) { closeTo(0); out += PAGEBREAK; }
@@ -344,10 +397,6 @@ const DOCX = (() => {
 
     const body = kid(doc, 'body');
     let html = await blocks(body, rels);
-    if (usedNotes.length) {
-      warnings.add('les notes de bas de page (placées à la fin du document)');
-      html += '<p>────────</p>' + usedNotes.map((n, i) => `<p style="font-size:9pt">[${i + 1}] ${esc(n)}</p>`).join('');
-    }
 
     const sect = kid(body, 'sectPr');
     const page = { ...DEFAULT_PAGE };
@@ -356,6 +405,7 @@ const DOCX = (() => {
     const mar = kid(sect, 'pgMar');
     if (mar) for (const k of ['top', 'right', 'bottom', 'left']) page[k] = Math.max(0, twipMm(num(attr(mar, k), 1440)));
     if (all(body, 'sectPr').length > 1) warnings.add('les sections multiples (une seule mise en page est gardée)');
+    const columns = Math.max(1, Math.min(3, num(attr(kid(sect, 'cols'), 'num'), 1)));
 
     let header = '', footer = '', pageNumbers = false;
     for (const [kind, refName] of [['header', 'headerReference'], ['footer', 'footerReference']]) {
@@ -372,7 +422,7 @@ const DOCX = (() => {
       if (kind === 'header') header = textValue; else footer = textValue;
       if (all(part, 'blip').length) warnings.add('les images d’en-tête et de pied de page');
     }
-    return { html: html || '<p><br></p>', page, header, footer, pageNumbers, base, warnings: [...warnings] };
+    return { html: html || '<p><br></p>', page, header, footer, pageNumbers, columns, base, warnings: [...warnings] };
   }
 
   const PAGEBREAK = '<div class="pagebreak" contenteditable="false">Saut de page</div>';
@@ -394,7 +444,7 @@ const DOCX = (() => {
     if (tag === 'B' || tag === 'STRONG') g.b = true;
     if (tag === 'I' || tag === 'EM') g.i = true;
     if (tag === 'U') g.u = true;
-    if (tag === 'S' || tag === 'STRIKE' || tag === 'DEL') g.s = true;
+    if (tag === 'S' || tag === 'STRIKE' || (tag === 'DEL' && !el.classList.contains('chg'))) g.s = true;
     if (tag === 'SUP') g.vert = 'superscript';
     if (tag === 'SUB') g.vert = 'subscript';
     if (tag === 'CODE') g.font = 'Consolas';
@@ -437,13 +487,24 @@ const DOCX = (() => {
   }
 
   async function write(model) {
-    const { root, page = DEFAULT_PAGE, header = '', footer = '', pageNumbers = false, base = { font: 'Calibri', size: 11, line: 1.15, after: 8 }, title = 'Document' } = model;
+    const { root, page = DEFAULT_PAGE, header = '', footer = '', pageNumbers = false, columns = 1, base = { font: 'Calibri', size: 11, line: 1.15, after: 8 }, title = 'Document' } = model;
     const zip = new JSZip();
     const rels = [{ id: 'rIdStyles', type: 'styles', target: 'styles.xml' }, { id: 'rIdNum', type: 'numbering', target: 'numbering.xml' }];
     let relId = 0, imageId = 0;
     const lists = []; // une définition par liste de premier niveau (numérotation indépendante)
     const bookmarks = new Map();
     const contentWidth = mmTwip(page.width - page.left - page.right);
+    const notes = [];
+    let changeId = 0;
+    const stamp = (v) => (/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?Z?$/.test(v || '') ? v : new Date().toISOString().slice(0, 19) + 'Z');
+    // Commentaires : repère le premier et le dernier morceau de chaque plage
+    const commentMap = new Map();
+    for (const el of root.querySelectorAll('span.comment[data-comment]')) {
+      const cid = el.dataset.cid || el.dataset.comment;
+      let c = commentMap.get(cid);
+      if (!c) commentMap.set(cid, (c = { id: commentMap.size, text: el.dataset.comment, author: el.dataset.author || 'Auteur', date: el.dataset.date, first: el }));
+      c.last = el;
+    }
 
     function imageXml(img) {
       const data = OOXML.parseDataURL(img.getAttribute('src'));
@@ -464,7 +525,8 @@ const DOCX = (() => {
     function textRun(textValue, f, pre) {
       const value = pre ? textValue : textValue.replace(/[ \n\r]+/g, ' ');
       if (!value) return '';
-      const parts = value.split(/(\t|\n)/).map((s) => (s === '\t' ? '<w:tab/>' : s === '\n' ? '<w:br/>' : s ? `<w:t xml:space="preserve">${esc(s)}</w:t>` : ''));
+      const t = f.deleted ? 'delText' : 't';
+      const parts = value.split(/(\t|\n)/).map((s) => (s === '\t' ? '<w:tab/>' : s === '\n' ? '<w:br/>' : s ? `<w:${t} xml:space="preserve">${esc(s)}</w:${t}>` : ''));
       return `<w:r>${rPrXml(f)}${parts.join('')}</w:r>`;
     }
 
@@ -476,6 +538,27 @@ const DOCX = (() => {
         return !node.nextSibling && (BLOCK.has(node.parentNode.tagName) || /^T[DH]$/.test(node.parentNode.tagName)) ? '' : '<w:r><w:br/></w:r>';
       }
       if (node.tagName === 'IMG') return imageXml(node);
+      if (node.classList.contains('fnref')) {
+        notes.push(node.dataset.note || '');
+        return `<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="${notes.length + 1}"/></w:r>`;
+      }
+      if (node.classList.contains('mergefield')) {
+        const name = node.dataset.field || '';
+        return `<w:fldSimple w:instr=" MERGEFIELD ${esc(/\s/.test(name) ? `"${name.replace(/"/g, '')}"` : name)} ">${textRun(`«${name}»`, f, true)}</w:fldSimple>`;
+      }
+      if (node.classList.contains('chg') && (node.tagName === 'INS' || node.tagName === 'DEL')) {
+        const kind = node.tagName.toLowerCase();
+        const inner = Array.from(node.childNodes).map((c) => inlineXml(c, { ...inlineFmt(node, f), ...(kind === 'del' && { deleted: true }) }, pre)).join('');
+        // Word n'accepte que des morceaux de texte à l'intérieur d'une modification
+        return inner.startsWith('<w:r>') ? `<w:${kind} w:id="${1000 + changeId++}" w:author="${esc(node.dataset.author || 'Auteur')}" w:date="${stamp(node.dataset.date)}">${inner}</w:${kind}>` : inner;
+      }
+      if (node.classList.contains('comment') && node.dataset.comment !== undefined) {
+        const c = commentMap.get(node.dataset.cid || node.dataset.comment);
+        const g2 = inlineFmt(node, f);
+        const inner = Array.from(node.childNodes).map((x) => inlineXml(x, g2, pre)).join('').replace(/\u200b/g, '');
+        return (c.first === node ? `<w:commentRangeStart w:id="${c.id}"/>` : '') + inner +
+          (c.last === node ? `<w:commentRangeEnd w:id="${c.id}"/><w:r><w:commentReference w:id="${c.id}"/></w:r>` : '');
+      }
       if (node.classList.contains('tab')) return `<w:r>${rPrXml(inlineFmt(node, f))}<w:tab/></w:r>`;
       const g = inlineFmt(node, f);
       const content = () => Array.from(node.childNodes).map((c) => inlineXml(c, g, pre)).join('');
@@ -669,8 +752,26 @@ const DOCX = (() => {
       refs += '<w:footerReference w:type="default" r:id="rIdFooter"/>';
     }
 
+    const simple = (tag, extra) => `<w:p>${tag}<w:r><w:t xml:space="preserve">${extra}</w:t></w:r></w:p>`;
+    if (notes.length) {
+      const separator = (id, type, tag) => `<w:footnote w:type="${type}" w:id="${id}"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:${tag}/></w:r></w:p></w:footnote>`;
+      const body = notes.map((text, i) => `<w:footnote w:id="${i + 2}">${text.split('\n').map((line, j) => `<w:p><w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr>${j ? '' : '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>'}${textRun(line, {}, true)}</w:p>`).join('')}</w:footnote>`).join('');
+      zip.file('word/footnotes.xml', `${OOXML.HEAD}<w:footnotes ${W}>${separator(0, 'separator', 'separator')}${separator(1, 'continuationSeparator', 'continuationSeparator')}${body}</w:footnotes>`);
+      rels.push({ id: 'rIdFootnotes', type: 'footnotes', target: 'footnotes.xml' });
+      overrides.push(['word/footnotes.xml', 'wordprocessingml.footnotes']);
+      zip.file('word/settings.xml', `${OOXML.HEAD}<w:settings ${W}><w:footnotePr><w:footnote w:id="0"/><w:footnote w:id="1"/></w:footnotePr></w:settings>`);
+      rels.push({ id: 'rIdSettings', type: 'settings', target: 'settings.xml' });
+      overrides.push(['word/settings.xml', 'wordprocessingml.settings']);
+    }
+    if (commentMap.size) {
+      const body = [...commentMap.values()].map((c) => `<w:comment w:id="${c.id}" w:author="${esc(c.author)}" w:date="${stamp(c.date)}" w:initials="${esc(c.author.slice(0, 2).toUpperCase())}">${c.text.split('\n').map((line) => simple('', esc(line))).join('')}</w:comment>`).join('');
+      zip.file('word/comments.xml', `${OOXML.HEAD}<w:comments ${W}>${body}</w:comments>`);
+      rels.push({ id: 'rIdComments', type: 'comments', target: 'comments.xml' });
+      overrides.push(['word/comments.xml', 'wordprocessingml.comments']);
+    }
+
     const landscape = page.width > page.height ? ' w:orient="landscape"' : '';
-    zip.file('word/document.xml', `${OOXML.HEAD}<w:document ${W}><w:body>${bodyXml}<w:sectPr>${refs}<w:pgSz w:w="${mmTwip(page.width)}" w:h="${mmTwip(page.height)}"${landscape}/><w:pgMar w:top="${mmTwip(page.top)}" w:right="${mmTwip(page.right)}" w:bottom="${mmTwip(page.bottom)}" w:left="${mmTwip(page.left)}" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>`);
+    zip.file('word/document.xml', `${OOXML.HEAD}<w:document ${W}><w:body>${bodyXml}<w:sectPr>${refs}<w:pgSz w:w="${mmTwip(page.width)}" w:h="${mmTwip(page.height)}"${landscape}/><w:pgMar w:top="${mmTwip(page.top)}" w:right="${mmTwip(page.right)}" w:bottom="${mmTwip(page.bottom)}" w:left="${mmTwip(page.left)}" w:header="708" w:footer="708" w:gutter="0"/>${columns > 1 ? `<w:cols w:num="${columns}" w:space="708"/>` : ''}</w:sectPr></w:body></w:document>`);
 
     const pStyle = (id, name, rpr, ppr = '') => `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr>${ppr}</w:pPr><w:rPr>${rpr}</w:rPr></w:style>`;
     const heading = (n, size, color) => pStyle('Heading' + n, 'heading ' + n, `<w:b/><w:color w:val="${color}"/><w:sz w:val="${size * 2}"/>`, `<w:keepNext/><w:spacing w:before="240" w:after="80"/><w:outlineLvl w:val="${n - 1}"/>`);
@@ -680,6 +781,8 @@ const DOCX = (() => {
       heading(1, 20, '1F4E8C') + heading(2, 16, '1F4E8C') + heading(3, 13, '1F4E8C') + heading(4, 12, '1F4E8C') + heading(5, 11, '1F4E8C') + heading(6, 11, '555555') +
       pStyle('Title', 'Title', '<w:sz w:val="52"/>', '<w:spacing w:after="120"/>') + pStyle('Subtitle', 'Subtitle', '<w:color w:val="5A6270"/><w:sz w:val="28"/>') +
       pStyle('Quote', 'Quote', '<w:i/><w:color w:val="4A5160"/>', '<w:ind w:left="567" w:right="567"/>') + pStyle('ListParagraph', 'List Paragraph', '', '<w:spacing w:after="40"/><w:ind w:left="720"/>') +
+      pStyle('FootnoteText', 'footnote text', '<w:sz w:val="18"/>', '<w:spacing w:after="0" w:line="240" w:lineRule="auto"/>') +
+      '<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>' +
       '<w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style>' +
       '<w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/><w:tblPr><w:tblBorders>' + ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((s) => `<w:${s} w:val="single" w:sz="4" w:space="0" w:color="808080"/>`).join('') + '</w:tblBorders></w:tblPr></w:style></w:styles>');
 
