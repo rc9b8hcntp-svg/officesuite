@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Traitement de texte, tableur et présentations, compatibles .docx, .xlsx et .pptx",
   "main": "main.js",
-  "author": "Maxence",
+  "author": "Claude",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
@@ -18,7 +18,7 @@
   "build": {
     "appId": "fr.maxence.officesuite",
     "productName": "Office Suite",
-    "copyright": "Maxence",
+    "copyright": "Claude",
     "directories": { "output": "dist" },
     "afterSign": "build/adhoc-sign.js",
     "files": ["main.js", "preload.js", "updater.js", "downloader.js", "src/**/*", "build/icon.png"],
